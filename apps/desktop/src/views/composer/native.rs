@@ -7,26 +7,25 @@
 //! `@` opens the member pop-up.
 
 use gpui::{
-    div, prelude::FluentBuilder as _, px, AnyElement, Context, ElementId, InteractiveElement as _,
-    IntoElement, ParentElement, SharedString, Styled, Window,
+    AnyElement, Context, ElementId, InteractiveElement as _, IntoElement, ParentElement,
+    SharedString, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
+    Sizable as _,
     button::Button,
     input::Textarea,
     menu::{DropdownMenu as _, PopupMenuItem},
-    Sizable as _,
 };
 
 use super::ComposerView;
 use crate::{
     copy::{composer as cc, fill, topic_rail as c},
     data::NewFile,
-    theme::{space, Type as _},
+    theme::{Type as _, space},
     ui::{
-        self,
-        native::{native_colors, NativeType as _},
+        self, Sym,
+        native::{NativeType as _, native_colors},
         sf_symbols::Sf,
-        Sym,
     },
 };
 
@@ -77,8 +76,8 @@ impl ComposerView {
     #[cfg(target_os = "windows")]
     fn take_screenshot(&mut self, cx: &mut Context<Self>) {
         use crate::ui::clipboard::{
-            windows::{app_in_front, sequence},
             Snip, SnipWait,
+            windows::{app_in_front, sequence},
         };
         const POLL: std::time::Duration = std::time::Duration::from_millis(250);
         self.snip += 1;
@@ -469,7 +468,7 @@ impl ComposerView {
                 gpui::MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
                     if enabled {
-                        this.input_focus(cx).focus(window);
+                        this.input_focus(cx).focus(window, cx);
                         cx.notify();
                     }
                 }),
