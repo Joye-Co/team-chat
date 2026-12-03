@@ -462,6 +462,17 @@ impl ComposerView {
             .border_color(k.separator)
             .shadow(ui::native::tokens::shadow::xs())
             .cursor_text()
+            // The whole frame is the field: a press anywhere in it (padding,
+            // the lines above, the hint) puts the caret in the text.
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    if enabled {
+                        this.input.focus_handle(cx).focus(window);
+                        cx.notify();
+                    }
+                }),
+            )
             .p(space::S8)
             .flex()
             .flex_col()
@@ -502,8 +513,18 @@ impl ComposerView {
                     .flex()
                     .items_center()
                     .gap(space::S4)
-                    .child(add)
-                    .children(mention)
+                    // The tools keep their own press: it must not reach the frame.
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(space::S4)
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .child(add)
+                            .children(mention),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -514,7 +535,12 @@ impl ComposerView {
                             .one_line()
                             .children(hint),
                     )
-                    .child(send),
+                    .child(
+                        div().on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation()
+                        })
+                        .child(send),
+                    ),
             );
 
         let anchor = self.anchor.clone();
