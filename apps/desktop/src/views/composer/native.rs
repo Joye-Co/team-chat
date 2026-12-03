@@ -7,25 +7,26 @@
 //! `@` opens the member pop-up.
 
 use gpui::{
-    AnyElement, Context, ElementId, InteractiveElement as _, IntoElement, ParentElement,
-    SharedString, Styled, Window, div, prelude::FluentBuilder as _, px,
+    div, prelude::FluentBuilder as _, px, AnyElement, Context, ElementId, InteractiveElement as _,
+    IntoElement, ParentElement, SharedString, Styled, Window,
 };
 use gpui_component::{
-    Sizable as _,
     button::Button,
     input::Textarea,
     menu::{DropdownMenu as _, PopupMenuItem},
+    Sizable as _,
 };
 
 use super::ComposerView;
 use crate::{
     copy::{composer as cc, fill, topic_rail as c},
     data::NewFile,
-    theme::{Type as _, space},
+    theme::{space, Type as _},
     ui::{
-        self, Sym,
-        native::{NativeType as _, native_colors},
+        self,
+        native::{native_colors, NativeType as _},
         sf_symbols::Sf,
+        Sym,
     },
 };
 
@@ -76,8 +77,8 @@ impl ComposerView {
     #[cfg(target_os = "windows")]
     fn take_screenshot(&mut self, cx: &mut Context<Self>) {
         use crate::ui::clipboard::{
-            Snip, SnipWait,
             windows::{app_in_front, sequence},
+            Snip, SnipWait,
         };
         const POLL: std::time::Duration = std::time::Duration::from_millis(250);
         self.snip += 1;
@@ -468,7 +469,7 @@ impl ComposerView {
                 gpui::MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
                     if enabled {
-                        this.input.focus_handle(cx).focus(window);
+                        this.input_focus(cx).focus(window);
                         cx.notify();
                     }
                 }),
@@ -536,10 +537,11 @@ impl ComposerView {
                             .children(hint),
                     )
                     .child(
-                        div().on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation()
-                        })
-                        .child(send),
+                        div()
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .child(send),
                     ),
             );
 
