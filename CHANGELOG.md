@@ -3,6 +3,27 @@
 Each release is tagged `v<version>` and has a GitHub Release with the DMG, the machine daemon
 and the Windows installer; GitHub shows each file's SHA-256. Release notes for the team are in Chinese in `docs/releases/`.
 
+## 1.5.0 (unreleased)
+
+Notes: [docs/releases/1.5.0.md](docs/releases/1.5.0.md). D1 migration `0022_machine_routing`
+(`machines.note`, `bot_runners.machine_ids`; new columns only). Protocol: additive
+(`BotRunner.machineIds`, `Machine.note`, `Machine.capabilities`, front desk routing target and mode).
+The server is redeployed before the release. 1.4.0 clients and daemons keep working.
+
+- Multi-computer pools and automatic routing (#342): assign multiple computers to an AI member,
+  route runs by OS, capabilities, and machine notes (`must` queuing / `prefer` fallback, overriding
+  `lastSession` on environment switches), and edit machine purpose notes (up to 300 chars) in
+  Settings › 电脑.
+- Linux direct-host mode (#342): `runsIn: "host"` without `[vm]`, reporting capabilities (`sudo`,
+  `docker`) and initialized via `scripts/runner/host-setup-direct.sh` (non-root user with
+  passwordless `sudo`, `docker` group, and `systemd --user` linger).
+- Desktop performance (#341): faster GPUI startup, settings rendering, and timeline scrolling.
+- Fixes: shrink the right pane beside the page on narrow windows (#335), let done cards and
+  hand-off rows mention and quote like message rows (#336), deliver follow-ups without `@` to the
+  front desk at any time (#337), fit long page and video embed IDs so attached videos and pages
+  open (#338), give each scroll box its own scrollbar drag state (#339), and focus the composer
+  text when clicking anywhere inside its frame (#340).
+
 ## 1.4.0 (2026-11-19)
 
 Notes: [docs/releases/1.4.0.md](docs/releases/1.4.0.md). D1 migrations `0020_hide_delete` and
