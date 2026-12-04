@@ -64,7 +64,8 @@ pub fn open_memory_for_scene(
             })
         })
         .map_err(|e| e.to_string())?;
-    Ok((handle, parts.0, parts.1))
+    let board = parts.0.ok_or_else(|| "memory board".to_string())?;
+    Ok((handle, board, parts.1))
 }
 
 fn open_home_month(

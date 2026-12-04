@@ -51,13 +51,17 @@ pub struct BotQuick {
 /// Whether the 常用设置 entry shows for `member`: an active AI member, and I am an admin or
 /// it is my own (design-personal-ai 3.1; the server lets only them change a runner).
 pub fn can_open(services: &Services, member: &Member) -> bool {
-    shows_for(
-        member,
-        i_am_owner(services),
-        super::my_id(services).as_deref(),
-    )
+    // The cheap checks first: this runs for every row drawn.
+    member.is_bot()
+        && !member.deactivated
+        && shows_for(
+            member,
+            i_am_owner(services),
+            super::my_id(services).as_deref(),
+        )
 }
 
+/// Admins, and a member for an AI member of their own.
 fn shows_for(member: &Member, owner: bool, me: Option<&str>) -> bool {
     let mine = me.is_some() && member.owner_id.as_deref() == me;
     (owner || mine) && member.is_bot() && !member.deactivated

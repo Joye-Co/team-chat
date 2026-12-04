@@ -73,11 +73,7 @@ impl Frame {
 
 /// The saved frame when it still fits a screen.
 pub fn saved(cx: &App) -> Option<WindowBounds> {
-    let value = std::fs::read(crate::views::columns::layout_file())
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())?
-        .get(KEY)
-        .cloned()?;
+    let value = crate::views::shell::layout::get(KEY)?;
     let frame: Frame = serde_json::from_value(value).ok()?;
     let screens: Vec<_> = cx.displays().iter().map(|d| d.bounds()).collect();
     let min = (

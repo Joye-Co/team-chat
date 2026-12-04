@@ -111,13 +111,22 @@ struct Roster {
     me: Option<String>,
     /// Sorted for the pane (`sorted`).
     members: Vec<Member>,
-    /// Lowercased one-line names that more than one member has.
-    same_names: std::collections::HashSet<String>,
+    /// Member ids whose one-line name collides with another listed member's.
+    same_ids: std::collections::HashSet<String>,
+    /// Precomputed lowercased search haystack (`name + "\n" + role`) by member id.
+    search_lower: std::collections::HashMap<String, String>,
     /// An AI member's word (等你, 在做 n/m, 空闲) by member id.
     words: std::collections::HashMap<String, String>,
 }
 
 impl Roster {
+    fn rules_only(services: &Services) -> Self {
+        Roster {
+            owner: i_am_owner(services),
+            ..Self::default()
+        }
+    }
+
     fn read(services: &Services) -> Self {
         let me = services.me();
         let all = services.provider.members();
@@ -131,13 +140,25 @@ impl Roster {
             me.as_deref(),
         );
         let mut seen = std::collections::HashMap::<String, usize>::new();
+        let mut one_lines = Vec::with_capacity(members.len());
+        let mut search_lower = std::collections::HashMap::with_capacity(members.len());
         for m in &members {
-            *seen.entry(one_line(&m.name).to_lowercase()).or_default() += 1;
+            let key = one_line(&m.name).to_lowercase();
+            *seen.entry(key.clone()).or_default() += 1;
+            one_lines.push(key);
+            let hay = match m.role.as_deref() {
+                Some(r) if !r.is_empty() => {
+                    format!("{}\n{}", m.name.to_lowercase(), r.to_lowercase())
+                }
+                _ => m.name.to_lowercase(),
+            };
+            search_lower.insert(m.id.clone(), hay);
         }
-        let same_names = seen
-            .into_iter()
-            .filter(|(_, n)| *n > 1)
-            .map(|(name, _)| name)
+        let same_ids = members
+            .iter()
+            .zip(one_lines)
+            .filter(|(_, k)| seen.get(k).copied().unwrap_or(0) > 1)
+            .map(|(m, _)| m.id.clone())
             .collect();
         let words = Self::words(services, me.as_deref(), &members);
         Roster {
@@ -147,7 +168,8 @@ impl Roster {
             roles,
             me,
             members,
-            same_names,
+            same_ids,
+            search_lower,
             words,
         }
     }
@@ -172,7 +194,15 @@ impl Roster {
     }
 
     fn same_name(&self, m: &Member) -> bool {
-        self.same_names.contains(&one_line(&m.name).to_lowercase())
+        self.same_ids.contains(&m.id)
+    }
+
+    fn matches(&self, m: &Member, query: &str) -> bool {
+        query.is_empty()
+            || self
+                .search_lower
+                .get(&m.id)
+                .is_some_and(|hay| hay.contains(query))
     }
 }
 
@@ -184,7 +214,7 @@ pub struct MembersPage {
     rules: Option<ApprovalDefaults>,
     rules_status: Status,
     spend: Entity<InputState>,
-    filter: Entity<InputState>,
+    filter: Option<Entity<InputState>>,
     /// What the pane draws: both parts in Settings (self-tests), one in 团队管理.
     part: MembersPart,
     _subscriptions: Vec<Subscription>,
@@ -201,25 +231,44 @@ pub enum MembersPart {
 
 impl MembersPage {
     pub fn new(services: Services, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_part(services, MembersPart::Both, window, cx)
+    }
+
+    pub fn new_part(
+        services: Services,
+        part: MembersPart,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let spend =
             cx.new(|cx| InputState::new(window, cx).placeholder(s::RULES_SPEND_PLACEHOLDER));
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder(s::MEMBERS_FILTER));
-        let subscriptions = vec![
-            cx.subscribe(&filter, |_, _, e: &InputEvent, cx| {
+        let mut subscriptions = Vec::new();
+        let filter = (part != MembersPart::Rules).then(|| {
+            let f = cx.new(|cx| InputState::new(window, cx).placeholder(s::MEMBERS_FILTER));
+            subscriptions.push(cx.subscribe(&f, |_, _, e: &InputEvent, cx| {
                 if matches!(e, InputEvent::Change) {
                     cx.notify();
                 }
-            }),
+            }));
+            f
+        });
+        subscriptions.push(
             cx.subscribe(&services.hub, |this, _, changes: &Changes, cx| {
                 if changes.any(|c| matches!(c, Change::Members | Change::Session)) {
-                    this.roster = Roster::read(&this.services);
+                    this.roster = if this.part == MembersPart::Rules {
+                        Roster::rules_only(&this.services)
+                    } else {
+                        Roster::read(&this.services)
+                    };
                     cx.notify();
-                } else if changes.any(|c| {
-                    matches!(
-                        c,
-                        Change::Todo | Change::Runs { .. } | Change::Messages { .. }
-                    )
-                }) {
+                } else if this.part != MembersPart::Rules
+                    && changes.any(|c| {
+                        matches!(
+                            c,
+                            Change::Todo | Change::Runs { .. } | Change::Messages { .. }
+                        )
+                    })
+                {
                     // An AI member's word follows its asks and runs.
                     let words = Roster::words(
                         &this.services,
@@ -232,19 +281,27 @@ impl MembersPage {
                     }
                 }
             }),
-            inline_commit(&spend, window, cx, |this, text, window, cx| {
-                this.commit_spend(&text, window, cx)
-            }),
-        ];
+        );
+        subscriptions.push(inline_commit(
+            &spend,
+            window,
+            cx,
+            |this, text, window, cx| this.commit_spend(&text, window, cx),
+        ));
+        let roster = if part == MembersPart::Rules {
+            Roster::rules_only(&services)
+        } else {
+            Roster::read(&services)
+        };
         Self {
-            roster: Roster::read(&services),
+            roster,
             services,
             status: Status::Idle,
             rules: None,
             rules_status: Status::Idle,
             spend,
             filter,
-            part: MembersPart::Both,
+            part,
             _subscriptions: subscriptions,
         }
     }
@@ -353,7 +410,11 @@ impl MembersPage {
     /// Loads 默认规则.
     /// 团队管理 shows the roster and 默认规则 as two pages.
     pub fn set_part(&mut self, part: MembersPart, cx: &mut Context<Self>) {
+        let was_rules = self.part == MembersPart::Rules;
         self.part = part;
+        if was_rules && part != MembersPart::Rules {
+            self.roster = Roster::read(&self.services);
+        }
         cx.notify();
     }
 
@@ -909,17 +970,35 @@ impl MembersPage {
 impl Render for MembersPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let owner = self.roster.owner;
+        if self.part == MembersPart::Rules {
+            // The admin body already spaces its pages from the header: only the
+            // hairline stays, so a first card's ring is not clipped.
+            return widgets::pane()
+                .pt(metrics::HAIRLINE)
+                .child(self.rules_section(owner, window, cx));
+        }
+        if self.filter.is_none() {
+            let f = cx.new(|cx| InputState::new(window, cx).placeholder(s::MEMBERS_FILTER));
+            self._subscriptions
+                .push(cx.subscribe(&f, |_, _, e: &InputEvent, cx| {
+                    if matches!(e, InputEvent::Change) {
+                        cx.notify();
+                    }
+                }));
+            self.filter = Some(f);
+            if self.roster.members.is_empty() {
+                self.roster = Roster::read(&self.services);
+            }
+        }
         let me = self.roster.me.clone();
         let members = &self.roster.members;
         let same_name = |m: &Member| self.roster.same_name(m);
-        let query = self.filter.read(cx).value().trim().to_lowercase();
-        let matches = |m: &Member| {
-            query.is_empty()
-                || m.name.to_lowercase().contains(&query)
-                || m.role
-                    .as_deref()
-                    .is_some_and(|r| r.to_lowercase().contains(&query))
-        };
+        let query = self
+            .filter
+            .as_ref()
+            .map(|f| f.read(cx).value().trim().to_lowercase())
+            .unwrap_or_default();
+        let matches = |m: &Member| self.roster.matches(m, &query);
         let (active, off): (Vec<&Member>, Vec<&Member>) =
             members.iter().partition(|m| !m.deactivated);
         let active_rows: Vec<gpui::AnyElement> = active
@@ -1013,7 +1092,11 @@ impl Render for MembersPage {
                 .flex()
                 .flex_col()
                 .gap(tokens::space::S12)
-                .child(SearchField::new("members-filter", &self.filter).width(column))
+                .children(
+                    self.filter
+                        .as_ref()
+                        .map(|f| SearchField::new("members-filter", f).width(column)),
+                )
                 .child(GroupedForm::new().row(list))
                 .children(status),
         );
@@ -1030,13 +1113,6 @@ impl Render for MembersPage {
                 GroupedForm::new().row(widgets::item_rows(off_rows, tokens::avatar::MD, cx)),
             )
         });
-        if self.part == MembersPart::Rules {
-            // The admin body already spaces its pages from the header: only the
-            // hairline stays, so a first card's ring is not clipped.
-            return widgets::pane()
-                .pt(metrics::HAIRLINE)
-                .child(self.rules_section(owner, window, cx));
-        }
         widgets::pane()
             .child(members_section)
             .children(off_section)

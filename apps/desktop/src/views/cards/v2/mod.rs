@@ -175,8 +175,11 @@ pub fn render_message(
     let ctx = crate::views::timeline::extras::ExtrasContext {
         provider: &env.provider,
         members: &members,
+        members_by_id: None,
+        mention_targets: None,
         window_messages: &[],
         me: me.as_deref(),
+        block_refs: None,
     };
     Some(super::render_card(&v1, message, &ctx, window, cx))
 }
@@ -197,16 +200,13 @@ pub fn render(
 
     let me = env.me();
     let me_member = me.as_ref().and_then(|id| env.provider.member(id));
-    let requester = env
-        .provider
-        .topic(group_id, &msg.topic_id)
-        .map(|t| t.created_by);
+    let topic = env.provider.topic(group_id, &msg.topic_id);
     let viewer = Viewer {
         id: me.as_deref(),
         is_owner: me_member
             .as_ref()
             .is_some_and(|m| m.level == MemberLevel::Owner),
-        requester: requester.as_deref(),
+        requester: topic.as_ref().map(|t| t.created_by.as_str()),
     };
 
     let key = format!(
@@ -291,6 +291,7 @@ pub fn render(
     let ctx = Ctx {
         env,
         msg: &msg,
+        topic: &topic,
         card: &card,
         answers: &answers,
         state: &state,
@@ -316,6 +317,7 @@ pub fn render(
 pub(crate) struct Ctx<'a> {
     pub env: &'a CardEnv,
     pub msg: &'a CardV2Message,
+    pub topic: &'a Option<crate::data::Topic>,
     pub card: &'a Arc<CardV2>,
     pub answers: &'a [CardV2Answer],
     pub state: &'a CardState,
@@ -995,7 +997,7 @@ fn asked_names(ctx: &Ctx) -> String {
                     .map(|m| m.name),
             ),
             crate::data::cards_v2::ASK_FROM_REQUESTER => {
-                if let Some(t) = p.topic(&ctx.msg.group_id, &ctx.msg.topic_id) {
+                if let Some(t) = ctx.topic.as_ref() {
                     names.push(ctx.name(&t.created_by));
                 }
             }
@@ -1286,14 +1288,15 @@ fn header(ctx: &Ctx, cx: &App) -> Option<AnyElement> {
             .find(|g| g.id == ctx.msg.group_id)
             .map(|g| g.name)
             .unwrap_or_default();
-        let topic = p
-            .topic(&ctx.msg.group_id, &ctx.msg.topic_id)
-            .map(|t| t.title)
+        let topic = ctx
+            .topic
+            .as_ref()
+            .map(|t| t.title.as_str())
             .map(|t| {
                 if t.trim().is_empty() {
                     crate::copy::nav::UNTITLED.to_string()
                 } else {
-                    t
+                    t.to_string()
                 }
             })
             .unwrap_or_default();
