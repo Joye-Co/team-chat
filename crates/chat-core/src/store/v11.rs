@@ -636,17 +636,14 @@ impl Store {
 
     pub fn refetch(&self, group_id: &str) -> StoreResult<Option<Refetch>> {
         self.with_reader(|c| {
-            c.query_row(
-                "SELECT after, upto FROM log_refetch WHERE group_id = ?1",
-                [group_id],
-                |r| {
+            c.prepare_cached("SELECT after, upto FROM log_refetch WHERE group_id = ?1")?
+                .query_row([group_id], |r| {
                     Ok(Refetch {
                         after: r.get(0)?,
                         upto: r.get(1)?,
                     })
-                },
-            )
-            .optional()
+                })
+                .optional()
         })
     }
 

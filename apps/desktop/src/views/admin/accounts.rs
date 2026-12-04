@@ -87,11 +87,12 @@ impl LoginFlow {
 }
 
 /// The state of 订阅账号 and API 密钥.
+#[derive(Default)]
 pub struct State {
     pub login: Option<LoginFlow>,
-    code: Entity<InputState>,
-    key_name: Entity<InputState>,
-    key_value: Entity<InputState>,
+    code: Option<Entity<InputState>>,
+    key_name: Option<Entity<InputState>>,
+    key_value: Option<Entity<InputState>>,
     pub secrets: Option<MachineSecretsResponse>,
     pub secrets_for: Option<String>,
     pub secrets_error: Option<String>,
@@ -106,27 +107,31 @@ pub struct State {
 }
 
 impl State {
-    pub fn new(window: &mut Window, cx: &mut Context<AdminView>) -> State {
-        State {
-            login: None,
-            code: cx.new(|cx| InputState::new(window, cx).placeholder(m::CODE_PLACEHOLDER)),
-            key_name: cx
-                .new(|cx| InputState::new(window, cx).placeholder(m::KEYS_NAME_PLACEHOLDER)),
-            key_value: cx.new(|cx| {
+    pub(super) fn ensure_code(&mut self, window: &mut Window, cx: &mut Context<AdminView>) {
+        if self.code.is_none() {
+            self.code =
+                Some(cx.new(|cx| InputState::new(window, cx).placeholder(m::CODE_PLACEHOLDER)));
+        }
+    }
+
+    pub(super) fn ensure_keys(&mut self, window: &mut Window, cx: &mut Context<AdminView>) {
+        if self.key_name.is_none() {
+            self.key_name = Some(
+                cx.new(|cx| InputState::new(window, cx).placeholder(m::KEYS_NAME_PLACEHOLDER)),
+            );
+        }
+        if self.key_value.is_none() {
+            self.key_value = Some(cx.new(|cx| {
                 InputState::new(window, cx)
                     .masked(true)
                     .placeholder(m::KEYS_VALUE_PLACEHOLDER)
-            }),
-            secrets: None,
-            secrets_for: None,
-            secrets_error: None,
-            form_open: false,
-            form_members: vec![],
-            form_ask: false,
-            form_error: None,
-            saving: false,
-            notice: None,
+            }));
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_inputs(&self) -> bool {
+        self.code.is_some() || self.key_name.is_some() || self.key_value.is_some()
     }
 }
 
@@ -177,6 +182,36 @@ pub fn valid_key_name(name: &str) -> bool {
 }
 
 impl AdminView {
+    pub(super) fn refresh_lazy_page(
+        &mut self,
+        page: Page,
+        created: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match page {
+            Page::Ai => {
+                if let Some(ai) = &self.ai {
+                    ai.update(cx, |a, cx| a.refresh(window, cx));
+                }
+                if let Some(models) = &self.models {
+                    models.update(cx, |m, cx| m.refresh(cx));
+                }
+            }
+            Page::Rules => {
+                if let Some(rules) = &self.rules {
+                    rules.update(cx, |m, cx| m.refresh_rules(window, cx));
+                }
+            }
+            Page::Memory if !created => {
+                if let Some(mem) = &self.memory {
+                    mem.update(cx, |m, cx| m.load(cx));
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn show_page(&mut self, page: Page, cx: &mut Context<Self>) {
         if self.page != page {
             self.page = page;
@@ -196,7 +231,9 @@ impl AdminView {
                     self.fetch_team(cx)
                 }
                 Page::Home => self.fetch_home(cx),
-                Page::Memory => self.memory.update(cx, |m, cx| m.load(cx)),
+                Page::Memory | Page::Ai | Page::Rules => {
+                    self.pending_page_refresh = true;
+                }
                 _ => {}
             }
             cx.notify();
@@ -206,13 +243,9 @@ impl AdminView {
     /// [`Self::show_page`] from a click: panes that need the window load here.
     pub(super) fn open_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.show_page(page, cx);
-        if page == Page::Ai {
-            self.ai.update(cx, |a, cx| a.refresh(window, cx));
-            self.models.update(cx, |m, cx| m.refresh(cx));
-        }
-        if page == Page::Rules {
-            self.rules.update(cx, |m, cx| m.refresh_rules(window, cx));
-        }
+        self.pending_page_refresh = false;
+        let created = self.ensure_page_entities(page, window, cx);
+        self.refresh_lazy_page(page, created, window, cx);
     }
 
     /// Reads the machine's keys (on 打开 API 密钥, after a change, and with every refresh).
@@ -327,7 +360,11 @@ impl AdminView {
     }
 
     fn send_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let code = self.acct.code.read(cx).value().trim().to_string();
+        self.acct.ensure_code(window, cx);
+        let Some(code_input) = self.acct.code.clone() else {
+            return;
+        };
+        let code = code_input.read(cx).value().trim().to_string();
         let Some(flow) = self.acct.login.as_mut() else {
             return;
         };
@@ -342,9 +379,7 @@ impl AdminView {
             .services
             .provider
             .machine_login_code(&flow.machine_id, &login_id, &code);
-        self.acct
-            .code
-            .update(cx, |s, cx| s.set_value("", window, cx));
+        code_input.update(cx, |s, cx| s.set_value("", window, cx));
         cx.spawn(async move |this, cx| {
             let result = answer(reply).await;
             let _ = this.update(cx, |this, cx| {
@@ -380,6 +415,7 @@ impl AdminView {
     }
 
     fn open_key_form(&mut self, name: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        self.acct.ensure_keys(window, cx);
         self.acct.form_open = true;
         self.acct.form_error = None;
         self.acct.form_members.clear();
@@ -391,18 +427,29 @@ impl AdminView {
                 .is_some_and(|s| s.secrets.iter().any(|x| x.name == n && x.ask))
         });
         let name = name.unwrap_or("").to_string();
-        self.acct
-            .key_name
-            .update(cx, |s, cx| s.set_value(name, window, cx));
-        self.acct
-            .key_value
-            .update(cx, |s, cx| s.set_value("", window, cx));
+        if let Some(kn) = &self.acct.key_name {
+            kn.update(cx, |s, cx| s.set_value(name, window, cx));
+        }
+        if let Some(kv) = &self.acct.key_value {
+            kv.update(cx, |s, cx| s.set_value("", window, cx));
+        }
         cx.notify();
     }
 
     fn save_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = self.acct.key_name.read(cx).value().trim().to_string();
-        let value = self.acct.key_value.read(cx).value().trim().to_string();
+        self.acct.ensure_keys(window, cx);
+        let name = self
+            .acct
+            .key_name
+            .as_ref()
+            .map(|k| k.read(cx).value().trim().to_string())
+            .unwrap_or_default();
+        let value = self
+            .acct
+            .key_value
+            .as_ref()
+            .map(|k| k.read(cx).value().trim().to_string())
+            .unwrap_or_default();
         if !valid_key_name(&name) {
             self.acct.form_error = Some(m::KEYS_NAME_INVALID.into());
             cx.notify();
@@ -431,9 +478,9 @@ impl AdminView {
             self.acct.form_members.clone(),
             self.acct.form_ask,
         );
-        self.acct
-            .key_value
-            .update(cx, |s, cx| s.set_value("", window, cx));
+        if let Some(key_value) = &self.acct.key_value {
+            key_value.update(cx, |s, cx| s.set_value("", window, cx));
+        }
         cx.spawn(async move |this, cx| {
             let result = answer(reply).await;
             let _ = this.update(cx, |this, cx| {
@@ -829,12 +876,11 @@ impl AdminView {
                                 .flex()
                                 .items_center()
                                 .gap(space::S8)
-                                .child(
+                                .children(self.acct.code.as_ref().map(|code| {
                                     div().flex_1().min_w(gpui::Pixels::ZERO).child(
-                                        NativeTextField::new("login-code", &self.acct.code)
-                                            .full_width(),
-                                    ),
-                                )
+                                        NativeTextField::new("login-code", code).full_width(),
+                                    )
+                                }))
                                 .child(
                                     crate::ui::native::loading_push(
                                         push_button(
@@ -1248,11 +1294,12 @@ impl AdminView {
                     .items_center()
                     .gap(space::S12)
                     .child(label(m::KEYS_FIELD_NAME))
-                    .child(
-                        div().flex_1().min_w(gpui::Pixels::ZERO).child(
-                            NativeTextField::new("key-name", &self.acct.key_name).full_width(),
-                        ),
-                    ),
+                    .children(self.acct.key_name.as_ref().map(|kn| {
+                        div()
+                            .flex_1()
+                            .min_w(gpui::Pixels::ZERO)
+                            .child(NativeTextField::new("key-name", kn).full_width())
+                    })),
             )
             .child(
                 div()
@@ -1260,9 +1307,12 @@ impl AdminView {
                     .items_center()
                     .gap(space::S12)
                     .child(label(m::KEYS_FIELD_VALUE))
-                    .child(div().flex_1().min_w(gpui::Pixels::ZERO).child(
-                        NativeTextField::new("key-value", &self.acct.key_value).full_width(),
-                    )),
+                    .children(self.acct.key_value.as_ref().map(|kv| {
+                        div()
+                            .flex_1()
+                            .min_w(gpui::Pixels::ZERO)
+                            .child(NativeTextField::new("key-value", kv).full_width())
+                    })),
             )
             .child(
                 div()

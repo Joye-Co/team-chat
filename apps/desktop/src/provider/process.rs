@@ -77,7 +77,7 @@ pub(super) fn requester(requested_by: Option<String>) -> Option<String> {
     requested_by.filter(|id| id != ANONYMOUS_REQUESTER)
 }
 
-fn run_status(s: chat_core::proto::RunStatus) -> RunStatus {
+pub(super) fn run_status(s: chat_core::proto::RunStatus) -> RunStatus {
     use chat_core::proto::RunStatus as R;
     match s {
         R::Created => RunStatus::Created,

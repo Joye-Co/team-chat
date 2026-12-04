@@ -81,8 +81,11 @@ impl Render for Gallery {
         let ctx = ExtrasContext {
             provider: &self.provider,
             members: &self.members,
+            members_by_id: None,
+            mention_targets: None,
             window_messages: &self.messages,
             me: self.me.as_deref(),
+            block_refs: None,
         };
         let mut rows = Vec::new();
         for message in &self.messages {

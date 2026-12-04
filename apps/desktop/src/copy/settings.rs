@@ -553,4 +553,17 @@ crate::copy! {
     EDIT_AI_PINNED_HINT = "改名字、岗位、运行方式和代码仓库，保存后马上生效。",
     RULES_SPEND_HINT = "付费 API、云资源和购买超过时提醒先问批准的人，但不拦下。模型花费不算在内，每周预算在「用量」里设，花到会先停下来问你。",
     // --- end visual finish: settings ---
+    // --- 1.4.0: machine capabilities, note, and multi-computer selection ---
+    MACHINE_MODE_VM = "独立隔离",
+    MACHINE_MODE_HOST = "直接运行",
+    MACHINE_CAP_SUDO = "完整权限",
+    MACHINE_CAP_DOCKER = "容器",
+    MACHINE_NOTE_MENU = "用途说明…",
+    MACHINE_NOTE_TITLE = "「{name}」的用途说明",
+    MACHINE_NOTE_HINT = "说说这台电脑适合做什么、装了什么环境，方便 AI 成员按需挑选。",
+    MACHINE_NOTE_LABEL = "用途说明",
+    MACHINE_NOTE_PLACEHOLDER = "例如：跑 iOS 编译、带独立显卡、适合前端构建或部署服务",
+    BOT_PLACE_MULTI = "{first} 等 {n} 台",
+    BOT_PLACE_MULTI_HINT = "已选：{names}。选多台电脑时，成员会在每次接到请求时自动挑最合适的一台。",
+    BOT_PLACE_MINE_MULTI_HINT = "其中包含你自己的电脑：那台电脑上只做你交代的事。",
 }

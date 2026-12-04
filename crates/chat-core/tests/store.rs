@@ -989,3 +989,158 @@ fn a_cache_from_before_hide_delete_upgrades_with_everything_shown() {
     assert!(!s.group("G1").unwrap().unwrap().hidden);
     assert!(!s.member("M1").unwrap().unwrap().is_deleted());
 }
+
+#[test]
+fn store_revision_bumps_only_on_committed_writes() {
+    let (_d, s) = open();
+    let r0 = s.revision();
+    // Read-only queries never advance revision.
+    let _ = s.members().unwrap();
+    let _ = s.groups().unwrap();
+    assert_eq!(s.revision(), r0);
+
+    // Committed writes advance revision monotonically.
+    seed_topic(&s);
+    let r1 = s.revision();
+    assert!(r1 > r0);
+
+    // A rolled-back transaction (error inside `with_writer`) must NOT bump revision.
+    let bad = s.with_writer::<()>(|_tx| {
+        Err(chat_core::store::StoreError::Sqlite(
+            rusqlite::Error::InvalidQuery,
+        ))
+    });
+    assert!(bad.is_err());
+    assert_eq!(s.revision(), r1);
+}
+
+#[test]
+fn fast_status_and_timestamp_queries_handle_empty_boundaries_and_cards() {
+    use serde_json::json;
+
+    let (_d, s) = open();
+    // Empty database edge cases.
+    assert!(s.all_runs_status().unwrap().is_empty());
+    assert!(s.tail_status_rows("T1", 0).unwrap().is_empty());
+    assert!(s.tail_status_rows("T1", 30).unwrap().is_empty());
+    assert_eq!(s.latest_message_at_or_before("T1", None).unwrap(), None);
+    assert_eq!(s.latest_message_at_or_before("T1", Some(0)).unwrap(), None);
+
+    seed_topic(&s);
+    s.apply_events(
+        G1,
+        &[msg_created(3, message("M2", G1, "T1", ALICE, 3, "second"))],
+    )
+    .unwrap();
+    // M1 is at 1_002, M2 is at 1_003.
+    assert_eq!(
+        s.latest_message_at_or_before("T1", None).unwrap(),
+        Some(1_003)
+    );
+    assert_eq!(
+        s.latest_message_at_or_before("T1", Some(1_003)).unwrap(),
+        Some(1_003)
+    );
+    assert_eq!(
+        s.latest_message_at_or_before("T1", Some(1_002)).unwrap(),
+        Some(1_002)
+    );
+    assert_eq!(
+        s.latest_message_at_or_before("T1", Some(1_001)).unwrap(),
+        None
+    );
+
+    // Runs across multiple bots ordered newest `created_at` first.
+    let run1: BotRun = serde_json::from_value(json!({
+        "id": "R1", "botId": "B1", "groupId": G1, "topicId": "T1",
+        "status": "running", "requestedBy": ME, "createdAt": 100, "updatedAt": 200
+    }))
+    .unwrap();
+    let run2: BotRun = serde_json::from_value(json!({
+        "id": "R2", "botId": "B1", "groupId": G1, "topicId": "T1",
+        "status": "done", "requestedBy": ME, "createdAt": 500, "updatedAt": 600
+    }))
+    .unwrap();
+    let run_other: BotRun = serde_json::from_value(json!({
+        "id": "R3", "botId": "B2", "groupId": G1, "topicId": "T1",
+        "status": "failed", "requestedBy": ME, "createdAt": 350, "updatedAt": 400
+    }))
+    .unwrap();
+
+    // Card message (with `"card":` in JSON) vs plain message.
+    let mut card_msg = message("MCARD", G1, "T1", "B1", 7, "请确认");
+    card_msg.created_at = 1_500;
+    card_msg.card = Some(
+        serde_json::from_value(json!({
+            "v": 1,
+            "title": "审批",
+            "blocks": [],
+            "actions": [{ "id": "ok", "label": "同意" }]
+        }))
+        .unwrap(),
+    );
+
+    s.apply_events(
+        G1,
+        &[
+            ev(
+                4,
+                G1,
+                "B1",
+                EventData::RunUpdated(RunUpdatedData { run: run1 }),
+            ),
+            ev(
+                5,
+                G1,
+                "B1",
+                EventData::RunUpdated(RunUpdatedData { run: run2 }),
+            ),
+            ev(
+                6,
+                G1,
+                "B2",
+                EventData::RunUpdated(RunUpdatedData { run: run_other }),
+            ),
+            msg_created(7, card_msg),
+        ],
+    )
+    .unwrap();
+
+    let runs = s.all_runs_status().unwrap();
+    assert_eq!(
+        runs,
+        vec![
+            (G1.into(), "T1".into(), "B1".into(), RunStatus::Done),
+            (G1.into(), "T1".into(), "B2".into(), RunStatus::Failed),
+            (G1.into(), "T1".into(), "B1".into(), RunStatus::Running),
+        ]
+    );
+
+    let tail = s.tail_status_rows("T1", 10).unwrap();
+    assert_eq!(tail.len(), 3);
+    // Newest first: MCARD carries `card_raw` because it has `"card":`; plain M2/M1 skip `card_raw`.
+    assert_eq!(tail[0].id, "MCARD");
+    assert!(!tail[0].deleted);
+    assert!(tail[0].card_raw.is_some());
+    assert!(tail[1].card_raw.is_none());
+    assert!(tail[2].card_raw.is_none());
+
+    // Deleting MCARD suppresses loading `card_raw` on subsequent `tail_status_rows` queries.
+    s.apply_events(
+        G1,
+        &[ev(
+            8,
+            G1,
+            "B1",
+            EventData::MessageDeleted(MessageDeletedData {
+                message_id: "MCARD".into(),
+                deleted_at: 2_000,
+            }),
+        )],
+    )
+    .unwrap();
+    let tail_after = s.tail_status_rows("T1", 10).unwrap();
+    assert_eq!(tail_after[0].id, "MCARD");
+    assert!(tail_after[0].deleted);
+    assert!(tail_after[0].card_raw.is_none());
+}

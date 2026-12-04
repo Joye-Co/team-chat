@@ -64,6 +64,19 @@ pub mod feature {
 
 /// Most entries of `MachineMetrics.homes`.
 pub const MAX_HOMES: usize = 500;
+/// Most host capabilities a daemon reports in `hello.machine.capabilities`.
+pub const MAX_MACHINE_CAPABILITIES: usize = 16;
+
+/// A host capability name: `[a-z0-9][a-z0-9._-]{0,31}`.
+pub fn is_machine_capability(c: &str) -> bool {
+    let b = c.as_bytes();
+    !b.is_empty()
+        && b.len() <= 32
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b[1..].iter().all(|x| {
+            x.is_ascii_lowercase() || x.is_ascii_digit() || matches!(x, b'.' | b'_' | b'-')
+        })
+}
 
 /// Most entries of `MachineMetrics.problems` (机 5.4).
 pub const MAX_DAEMON_PROBLEMS: usize = 20;
@@ -144,6 +157,9 @@ pub struct MachineInfo {
     /// ([`crate::github::MACHINE_RUNS_IN`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runs_in: Option<String>,
+    /// Host capabilities reported by the daemon, e.g. `"sudo"`, `"docker"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

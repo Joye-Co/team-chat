@@ -9,7 +9,8 @@ repository; the app on your Mac or Windows computer then signs in to it.
 
 Part 1 takes you from a fresh Ubuntu machine and a Cloudflare account to the app signed in and
 this computer working for your AI members. Part 2 is for a team that also runs AI members on a
-Linux host in microVMs; skip it when your own computer is enough.
+Linux host in microVMs; Part 3 is for running AI members directly on your own high-privilege Linux
+computer without VMs. Skip Parts 2 and 3 when your own Mac or Windows computer is enough.
 
 Only Ubuntu (24.04 LTS) is supported for running these scripts. They also run on macOS, but this
 guide does not cover it.
@@ -472,6 +473,72 @@ it, is thrown away after its run.
   step above. Also remove `shares = [...]` from `[vm]` in `daemon.toml` if you added it (the
   daemon skips those folders anyway).
 
+## Part 3. A personal high-privilege Linux host (direct host, no VMs)
+
+If you want your AI members to work directly on your own Linux computer or dedicated cloud box with
+full local tooling (Docker, Rust, Node.js, Bun, optional passwordless `sudo`) and no Firecracker
+microVM layer (`runsIn: "host"`), use the direct-host setup instead of Part 2.
+
+**Security boundary.** Without `[vm]`, runs execute straight on the host as the daemon's Linux
+user, with access to everything that user can read or run (including passwordless `sudo` when
+enabled). Register this host as **your own personal computer** so it only runs work you ask for.
+For a shared team host where multiple people run AI members, use Part 2 (`host-setup.sh` with
+Firecracker microVMs).
+
+**Why not UID 0 (`root`).** Even in high-privilege mode, do not run the daemon or CLIs directly as
+`root`: Claude Code's `--permission-mode bypassPermissions` refuses to run as UID 0, and the Linux
+daemon runs as a `systemd --user` service with `loginctl enable-linger`. Creating a dedicated
+non-root user (default `agent`) with `NOPASSWD:ALL` sudo and `docker` group membership gives full
+system access while satisfying both requirements.
+
+### Install
+
+1. **Host setup**, as root on an Ubuntu 24.04 LTS machine:
+
+   ```sh
+   git clone https://github.com/Joye-Co/team-chat.git /root/team-chat
+   cd /root/team-chat && git checkout v<version>      # the version of your server, or main
+   bash scripts/runner/host-setup-direct.sh
+   ```
+
+   Preview first with `--dry-run`. Common flags: `--user <name>` (default `agent`), `--no-sudo`
+   (skip `/etc/sudoers.d/<user>`), `--no-docker` (skip Docker), `--work-root <dir>` (default
+   `/srv/runner/runs`), `--daemon-version <ver>` (default `latest`).
+
+   It installs build and CLI tools (`build-essential`, `pkg-config`, `cmake`, `git`, `gh`, `jq`,
+   `ripgrep`, `sqlite3`, `curl`, `ca-certificates`), Docker (unless `--no-docker`), Node.js 24,
+   Bun, `rustup`, `sccache`, `@anthropic-ai/claude-code`, `@openai/codex`, creates the non-root
+   user with `/etc/sudoers.d/<user>` (`NOPASSWD:ALL`, mode `0440`, validated with `visudo -cf`) and
+   `docker` group, enables `loginctl enable-linger <user>`, installs the daemon with
+   `scripts/runner/install-daemon.sh --owner <user>`, and writes a starter
+   `~<user>/.config/team-chat/daemon.toml` **without `[vm]`** pointing `work_root` at
+   `--work-root`.
+
+2. **Register as a personal computer.** In the app, open **设置 › 电脑 › 添加电脑** and add this
+   machine as your personal computer (我的电脑), then save the issued machine token on the host
+   as the daemon user with mode `0600` (for example `~/.config/team-chat/production/machine-token`).
+   Edit `~agent/.config/team-chat/daemon.toml` so `server_url` and `token_file` match your server.
+   Keep `[vm]` omitted so runs execute directly on the host.
+
+3. **Sign in to the CLIs and GitHub**, in an interactive login session as that user (`ssh agent@<host>`,
+   not `su`, so `systemd --user` has a session):
+
+   ```sh
+   claude                         # sign in with your subscription
+   codex login --device-auth      # if you use Codex
+   gh auth login                  # allow git credential setup for direct-host pushes
+   ```
+
+4. **Check and start the service**, in the same login session as `agent`:
+
+   ```sh
+   ~/.local/bin/team-chat-daemon doctor            # exit code 0: nothing wrong
+   ~/.local/bin/team-chat-daemon install-service   # systemd --user team-chat-daemon.service
+   systemctl --user status team-chat-daemon
+   ```
+
+   The machine appears online in **设置 › 电脑** as your personal computer.
+
 ## What nobody has run for real yet
 
 This guide was written from the scripts and checked without a Cloudflare account. These parts
@@ -488,3 +555,6 @@ have not been carried out end to end on a fresh Ubuntu machine and a new Cloudfl
 - Part 2 from a fresh host: the guest kernel, the daemon that `host-setup.sh` installs from the
   release and its self-update against a self-hosted server, the CLI sign-ins and the config
   above.
+- Part 3 (`scripts/runner/host-setup-direct.sh`): syntax, option validation, and `--dry-run` plans
+  are tested (`scripts/runner/host-scripts-test.sh` and `scripts/test-release-scripts.sh`), not yet
+  run end to end on a fresh Ubuntu 24.04 machine.

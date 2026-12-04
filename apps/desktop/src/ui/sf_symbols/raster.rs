@@ -111,6 +111,7 @@ pub fn draw_ink(
         // fits.
         let mut fit = point * limit as f32 / big as f32;
         fit = (fit * 4.).floor() / 4.;
+        let mut stepped_down = false;
         loop {
             let c = appkit::draw(name, fit, weight, scale)?;
             let (a, b, c1, d) = c.ink()?;
@@ -119,22 +120,59 @@ pub fn draw_ink(
                 break;
             }
             fit -= 0.25;
+            stepped_down = true;
         }
         // Filling a square: ink does not grow exactly linearly and one
-        // quarter point can move an edge by two device pixels, so go up a
-        // twentieth of a point at a time while the ink still fits.
+        // quarter point can move an edge by two device pixels, so find the
+        // largest 0.05 pt step whose ink still fits via bracket + binary search
+        // (~5–8 AppKit draws worst-case instead of up to 80).
         if ink.is_some() {
-            for _ in 0..80 {
-                let next = fit + 0.05;
-                let Some(c) = appkit::draw(name, next, weight, scale) else {
-                    break;
-                };
-                let Some((a, b, c1, d)) = c.ink() else { break };
-                if (c1 - a).max(d - b) > limit {
-                    break;
+            let base = (fit * 20.).round() as i32;
+            let mut lo = base;
+            let mut hi = if stepped_down {
+                base + 5
+            } else {
+                let mut step = 5;
+                let mut bound = base + 80;
+                while step <= 80 {
+                    let cand = base + step;
+                    let pt = cand as f32 * 0.05;
+                    let Some(c) = appkit::draw(name, pt, weight, scale) else {
+                        bound = cand;
+                        break;
+                    };
+                    let Some((a, b, c1, d)) = c.ink() else {
+                        bound = cand;
+                        break;
+                    };
+                    if (c1 - a).max(d - b) > limit {
+                        bound = cand;
+                        break;
+                    }
+                    canvas = c;
+                    lo = cand;
+                    fit = pt;
+                    if step == 80 {
+                        bound = lo + 1;
+                        break;
+                    }
+                    step = (step * 2).min(80);
                 }
-                canvas = c;
-                fit = next;
+                bound
+            };
+            while lo + 1 < hi {
+                let mid = lo + (hi - lo) / 2;
+                let pt = mid as f32 * 0.05;
+                match appkit::draw(name, pt, weight, scale)
+                    .and_then(|c| c.ink().map(|box_| (c, box_)))
+                {
+                    Some((c, (a, b, c1, d))) if (c1 - a).max(d - b) <= limit => {
+                        canvas = c;
+                        lo = mid;
+                        fit = pt;
+                    }
+                    _ => hi = mid,
+                }
             }
         }
         point = fit;

@@ -113,6 +113,7 @@ pub fn look_of(s: Signals) -> Look {
 }
 
 /// The status of a member for whom the tracker has no entry yet.
+#[allow(dead_code)]
 pub fn fallback(member: &Member) -> CharacterStatus {
     status_of(Signals {
         present: member.online && !member.deactivated,
@@ -129,6 +130,7 @@ pub struct StatusBoard {
 impl Global for StatusBoard {}
 
 impl StatusBoard {
+    #[cfg(test)]
     pub fn get(&self, member_id: &str) -> Option<CharacterStatus> {
         self.looks.get(member_id).map(|l| l.status)
     }
@@ -137,12 +139,24 @@ impl StatusBoard {
         self.looks.get(member_id).copied()
     }
 
+    /// The look of a member by id and presence flags without cloning `Member`.
+    pub fn look_by_id(cx: &App, member_id: &str, online: bool, deactivated: bool) -> Look {
+        cx.try_global::<StatusBoard>()
+            .and_then(|b| b.get_look(member_id))
+            .unwrap_or_else(|| {
+                status_of(Signals {
+                    present: online && !deactivated,
+                    ..Signals::default()
+                })
+                .into()
+            })
+    }
+
     /// The look of a member: the board's entry, else [`fallback`] with its
     /// default face.
+    #[allow(dead_code)]
     pub fn look(cx: &App, member: &Member) -> Look {
-        cx.try_global::<StatusBoard>()
-            .and_then(|b| b.get_look(&member.id))
-            .unwrap_or_else(|| fallback(member).into())
+        Self::look_by_id(cx, &member.id, member.online, member.deactivated)
     }
 }
 
@@ -201,109 +215,106 @@ impl StatusTracker {
 
     fn scan_all(&mut self) {
         let now = crate::selftest::clock::utc_now().timestamp_millis();
+        self.runs = self.provider.all_newest_run_statuses();
         for group in self.provider.groups() {
             let topics = self.provider.topics(&group.id);
             for t in &topics {
-                if now - t.last_activity_at <= RECENT_MS {
-                    self.read_streaming(&group.id, &t.id);
-                }
-                if t.status != TopicStatus::Done {
-                    self.read_runs(&group.id, &t.id);
-                    self.read_asks(&group.id, &t.id);
+                let streaming_tail = if now - t.last_activity_at <= RECENT_MS {
+                    TAIL
+                } else {
+                    0
+                };
+                let ask_tail = if t.status != TopicStatus::Done {
+                    ASK_TAIL
+                } else {
+                    0
+                };
+                if streaming_tail > 0 || ask_tail > 0 {
+                    self.read_topic_signals(&group.id, &t.id, streaming_tail, ask_tail);
                 }
             }
             self.owned.insert(group.id.clone(), owned_of(&topics));
         }
     }
 
-    fn read_streaming(&mut self, group_id: &str, topic_id: &str) -> HashSet<MemberId> {
-        let window = self.provider.messages(group_id, topic_id, TAIL);
-        let now: HashSet<MemberId> = window
-            .messages
-            .iter()
-            .filter(|m| m.streaming && m.deleted_at.is_none())
-            .map(|m| m.author_id.clone())
-            .collect();
+    /// Reads both streaming replies and unanswered ask/draft cards in a single pass.
+    /// Returns `(previous_streaming, changed)`.
+    fn read_topic_signals(
+        &mut self,
+        group_id: &str,
+        topic_id: &str,
+        streaming_tail: usize,
+        ask_tail: usize,
+    ) -> (HashSet<MemberId>, bool) {
+        let (now_streaming, waiting_asks) =
+            self.provider
+                .topic_bot_signals(group_id, topic_id, streaming_tail, ask_tail);
         let key = (group_id.to_string(), topic_id.to_string());
-        let before = if now.is_empty() {
-            self.streaming.remove(&key)
+        let asks_changed = if ask_tail == 0 || waiting_asks.is_empty() {
+            self.asks.remove(&key).is_some()
         } else {
-            self.streaming.insert(key, now.clone())
+            self.asks.insert(key.clone(), waiting_asks.clone()) != Some(waiting_asks)
         };
-        before.unwrap_or_default()
-    }
-
-    /// The bots whose ask or draft card in a topic waits for an answer: the
-    /// `warning` tone with buttons, and no press by anyone but its author.
-    fn read_asks(&mut self, group_id: &str, topic_id: &str) {
-        let key = (group_id.to_string(), topic_id.to_string());
-        if self
-            .provider
-            .topic(group_id, topic_id)
-            .is_some_and(|t| t.status == TopicStatus::Done)
-        {
-            self.asks.remove(&key);
-            return;
-        }
-        let window = self.provider.messages(group_id, topic_id, ASK_TAIL);
-        let waiting: HashSet<MemberId> = window
-            .messages
-            .iter()
-            .filter(|m| m.deleted_at.is_none())
-            .filter(|m| {
-                self.provider.card(group_id, &m.id).is_some_and(|card| {
-                    crate::views::cards::waits_for_viewer(&card)
-                        && card.actions.as_ref().is_some_and(|a| !a.is_empty())
-                        && !self
-                            .provider
-                            .card_presses(group_id, &m.id)
-                            .iter()
-                            .any(|p| p.actor_id != m.author_id)
-                })
-            })
-            .map(|m| m.author_id.clone())
-            .collect();
-        if waiting.is_empty() {
-            self.asks.remove(&key);
+        let (before, streaming_changed) = if streaming_tail == 0 {
+            (self.streaming.get(&key).cloned().unwrap_or_default(), false)
+        } else if now_streaming.is_empty() {
+            match self.streaming.remove(&key) {
+                Some(prev) => (prev, true),
+                None => (HashSet::new(), false),
+            }
         } else {
-            self.asks.insert(key, waiting);
-        }
+            let prev = self.streaming.insert(key, now_streaming.clone());
+            let changed = prev.as_ref() != Some(&now_streaming);
+            (prev.unwrap_or_default(), changed)
+        };
+        (before, asks_changed || streaming_changed)
     }
 
     /// The status of each bot's newest run in a topic (runs come newest
-    /// first).
-    fn read_runs(&mut self, group_id: &str, topic_id: &str) {
+    /// first). Returns `true` when `self.runs` changed.
+    fn read_runs(&mut self, group_id: &str, topic_id: &str) -> bool {
         let mut newest: HashMap<MemberId, RunStatus> = HashMap::new();
         for run in self.provider.runs(group_id, topic_id) {
             newest.entry(run.bot_id).or_insert(run.status);
         }
         let key = (group_id.to_string(), topic_id.to_string());
         if newest.is_empty() {
-            self.runs.remove(&key);
+            self.runs.remove(&key).is_some()
         } else {
-            self.runs.insert(key, newest);
+            self.runs.insert(key, newest.clone()) != Some(newest)
         }
     }
 
     fn apply(&mut self, changes: &Changes, cx: &mut Context<Self>) {
         let mut ended: Vec<MemberId> = Vec::new();
         let mut finished: Vec<MemberId> = Vec::new();
+        let mut dirty = false;
         for change in &changes.0 {
             match change {
                 Change::Messages { group_id, topic_id } => {
-                    self.read_asks(group_id, topic_id);
-                    let before = self.read_streaming(group_id, topic_id);
+                    let done = self
+                        .provider
+                        .topic(group_id, topic_id)
+                        .is_some_and(|t| t.status == TopicStatus::Done);
+                    let ask_tail = if done { 0 } else { ASK_TAIL };
+                    let (before, changed) =
+                        self.read_topic_signals(group_id, topic_id, TAIL, ask_tail);
+                    dirty |= changed;
                     let key = (group_id.clone(), topic_id.clone());
                     let after = self.streaming.get(&key).cloned().unwrap_or_default();
                     ended.extend(before.difference(&after).cloned());
                 }
-                Change::Runs { group_id, topic_id } => self.read_runs(group_id, topic_id),
+                Change::Runs { group_id, topic_id } => {
+                    dirty |= self.read_runs(group_id, topic_id);
+                }
                 Change::Topics { group_id } => {
                     let next = owned_of(&self.provider.topics(group_id));
                     let before = self.owned.insert(group_id.clone(), next.clone());
+                    dirty |= before.as_ref() != Some(&next);
                     finished.extend(newly_done(before.as_deref().unwrap_or(&[]), &next));
                 }
                 Change::Groups | Change::Session => {
+                    dirty = true;
                     for group in self.provider.groups() {
                         if !self.owned.contains_key(&group.id) {
                             let topics = self.provider.topics(&group.id);
@@ -311,10 +322,14 @@ impl StatusTracker {
                         }
                     }
                 }
+                Change::Members => {
+                    dirty = true;
+                }
                 _ => {}
             }
         }
         if !ended.is_empty() || !finished.is_empty() {
+            dirty = true;
             let until = cx.background_executor().now() + SUCCESS_FOR;
             for id in &ended {
                 // A reply that ends replaces an earlier topic's celebration.
@@ -331,7 +346,10 @@ impl StatusTracker {
             })
             .detach();
         }
-        self.publish(cx);
+        let now = cx.background_executor().now();
+        if dirty || self.success_until.values().any(|&t| t <= now) {
+            self.publish(cx);
+        }
     }
 
     /// The signals of every member with a character or a bot.

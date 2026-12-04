@@ -128,18 +128,22 @@ fn open_with(services: Services, page: Option<AdminPage>, cx: &mut App) {
     {
         return;
     }
-    if let Ok((handle, view)) = open_window(services, true, cx) {
-        if let Some(p) = page {
-            let _ = handle.update(cx, |_, window, cx| {
-                view.update(cx, |v, cx| v.open_page(p, window, cx))
-            });
-        }
+    if let Ok((handle, view)) = open_window_at(services, page, true, cx) {
         cx.set_global(AdminWindow(Some((handle, view.downgrade()))));
     }
 }
 
 pub fn open_window(
     services: Services,
+    focus: bool,
+    cx: &mut App,
+) -> Result<(AnyWindowHandle, Entity<AdminView>), String> {
+    open_window_at(services, None, focus, cx)
+}
+
+pub fn open_window_at(
+    services: Services,
+    page: Option<AdminPage>,
     focus: bool,
     cx: &mut App,
 ) -> Result<(AnyWindowHandle, Entity<AdminView>), String> {
@@ -160,8 +164,9 @@ pub fn open_window(
         show: true,
         ..Default::default()
     };
+    let initial = page.unwrap_or_default();
     gpui_kit::open_window(options, cx, move |window, cx| {
-        cx.new(|cx| AdminView::new(services, window, cx))
+        cx.new(|cx| AdminView::new_at(services, initial, window, cx))
     })
     .map_err(|e| e.to_string())
 }
@@ -174,9 +179,52 @@ enum Load {
     Failed(String),
 }
 
+#[derive(Clone, Default)]
+pub(super) struct SidebarSnap {
+    pub(super) members: Vec<crate::data::Member>,
+    me: Option<crate::data::Member>,
+    role: Option<crate::data::TeamRole>,
+    solo: bool,
+    active_members: u32,
+    team_memory: bool,
+}
+
+impl SidebarSnap {
+    fn read(services: &Services) -> Self {
+        let p = &services.provider;
+        let all = p.members();
+        let active_members = all.iter().filter(|x| !x.deactivated).count() as u32;
+        let solo = crate::views::settings::solo_in(&all);
+        let folded = p.connection() != crate::data::ConnectionState::Connecting
+            && crate::views::memory::model::single_user(&all);
+        let (me, role) = match p.session() {
+            crate::data::SessionState::SignedIn { me, .. } => {
+                let newest = all
+                    .iter()
+                    .find(|m| m.id == me.id)
+                    .cloned()
+                    .unwrap_or_else(|| me.clone());
+                let role = crate::data::TeamRole::of(&newest, &all);
+                (Some(me), Some(role))
+            }
+            _ => (None, None),
+        };
+        Self {
+            members: all,
+            me,
+            role,
+            solo,
+            active_members,
+            team_memory: !folded,
+        }
+    }
+}
+
 pub struct AdminView {
     services: Services,
     owner: bool,
+    window_active: bool,
+    sidebar_snap: SidebarSnap,
     machines: Option<Vec<MachineInfo>>,
     selected: Option<String>,
     range: Range,
@@ -197,21 +245,49 @@ pub struct AdminView {
     activity: activity::Activity,
     usage: usage::Usage,
     team: team::Team,
-    /// The panes that moved here from Settings.
-    rules: Entity<crate::views::settings::members::MembersPage>,
-    memory: Entity<crate::views::memory::MemoryBoard>,
-    ai: Entity<crate::views::settings::ai_service::AiServicePanel>,
+    /// The panes that moved here from Settings, lazily constructed when first opened.
+    rules: Option<Entity<crate::views::settings::members::MembersPage>>,
+    memory: Option<Entity<crate::views::memory::MemoryBoard>>,
+    ai: Option<Entity<crate::views::settings::ai_service::AiServicePanel>>,
     /// 模型, under AI 服务 on the same page.
-    models: Entity<crate::views::settings::worker_models::WorkerModelsPanel>,
+    models: Option<Entity<crate::views::settings::worker_models::WorkerModelsPanel>>,
+    pending_page_refresh: bool,
 }
 
 impl AdminView {
+    fn page_polls_machines(page: accounts::Page) -> bool {
+        !matches!(
+            page,
+            accounts::Page::Ai
+                | accounts::Page::Rules
+                | accounts::Page::Memory
+                | accounts::Page::Activity
+        )
+    }
+
     pub fn new(services: Services, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_at(services, accounts::Page::default(), window, cx)
+    }
+
+    pub fn new_at(
+        services: Services,
+        initial_page: accounts::Page,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let owner = i_am_owner(&services);
+        let sidebar_snap = SidebarSnap::read(&services);
         let poll = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(REFRESH_EVERY).await;
-                if this.update(cx, |this, cx| this.refresh(cx)).is_err() {
+                if this
+                    .update(cx, |this, cx| {
+                        if this.window_active && Self::page_polls_machines(this.page) {
+                            this.refresh(cx);
+                        }
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -221,7 +297,10 @@ impl AdminView {
             cx.subscribe(
                 &services.hub,
                 |this: &mut Self, _, changes: &Changes, cx| {
-                    if changes.any(|c| matches!(c, Change::Members | Change::Session)) {
+                    if changes.any(|c| {
+                        matches!(c, Change::Members | Change::Session | Change::Connection)
+                    }) {
+                        this.sidebar_snap = SidebarSnap::read(&this.services);
                         let owner = i_am_owner(&this.services);
                         if owner != this.owner {
                             this.owner = owner;
@@ -231,40 +310,21 @@ impl AdminView {
                     }
                 },
             ),
-            cx.observe_window_activation(window, |_, _, cx| cx.notify()),
+            cx.observe_window_activation(window, |this, window, cx| {
+                let active = window.is_window_active();
+                let became_active = active && !this.window_active;
+                this.window_active = active;
+                if became_active && Self::page_polls_machines(this.page) {
+                    this.refresh(cx);
+                }
+                cx.notify();
+            }),
         ];
-        let acct = accounts::State::new(window, cx);
-        let usage = usage::Usage::new(window, cx);
-        let team = team::Team::new(window, cx);
-        use crate::views::settings::members::{MembersPage, MembersPart};
-        let rules = cx.new(|cx| {
-            let mut p = MembersPage::new(services.clone(), window, cx);
-            p.set_part(MembersPart::Rules, cx);
-            p
-        });
-        let memory = cx.new(|cx| {
-            crate::views::memory::MemoryBoard::new(
-                services.clone(),
-                crate::data::memory::MemoryScope::Team,
-                crate::views::memory::Host::Settings,
-                String::new(),
-                cx,
-            )
-            .on_admin_panel()
-        });
-        let ai = cx.new(|cx| {
-            crate::views::settings::ai_service::AiServicePanel::new(services.clone(), window, cx)
-        });
-        let models = cx.new(|cx| {
-            crate::views::settings::worker_models::WorkerModelsPanel::new(
-                services.clone(),
-                window,
-                cx,
-            )
-        });
         let mut this = Self {
             services,
             owner,
+            window_active: window.is_window_active(),
+            sidebar_snap,
             machines: None,
             selected: None,
             range: Range::default(),
@@ -274,21 +334,104 @@ impl AdminView {
             load: Load::Idle,
             scroll: ScrollHandle::new(),
             nav_scroll: ScrollHandle::new(),
-            page: accounts::Page::default(),
-            acct,
+            page: initial_page,
+            acct: accounts::State::default(),
             fleet: fleet::Fleet::default(),
             activity: activity::Activity::default(),
-            usage,
-            team,
-            rules,
-            memory,
-            ai,
-            models,
+            usage: usage::Usage::default(),
+            team: team::Team::default(),
+            rules: None,
+            memory: None,
+            ai: None,
+            models: None,
+            pending_page_refresh: false,
             _poll: poll,
             _subs: subs,
         };
+        let created = this.ensure_page_entities(initial_page, window, cx);
+        this.refresh_lazy_page(initial_page, created, window, cx);
+        match initial_page {
+            accounts::Page::Activity => this.fetch_activity(false, cx),
+            accounts::Page::Usage => this.fetch_usage(cx),
+            accounts::Page::Members => this.fetch_team(cx),
+            _ => {}
+        }
         this.refresh(cx);
         this
+    }
+
+    pub(super) fn ensure_page_entities(
+        &mut self,
+        page: accounts::Page,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use crate::views::settings::members::{MembersPage, MembersPart};
+        match page {
+            accounts::Page::Accounts => {
+                self.acct.ensure_code(window, cx);
+                false
+            }
+            accounts::Page::Keys => {
+                self.acct.ensure_keys(window, cx);
+                false
+            }
+            accounts::Page::Usage => {
+                self.usage.ensure_budget(window, cx);
+                false
+            }
+            accounts::Page::Members => {
+                if let Some(sub) = self.team.ensure_search(window, cx) {
+                    self._subs.push(sub);
+                }
+                false
+            }
+            accounts::Page::Rules if self.rules.is_none() => {
+                let s = self.services.clone();
+                self.rules =
+                    Some(cx.new(|cx| MembersPage::new_part(s, MembersPart::Rules, window, cx)));
+                true
+            }
+            accounts::Page::Memory if self.memory.is_none() => {
+                let s = self.services.clone();
+                self.memory = Some(cx.new(|cx| {
+                    crate::views::memory::MemoryBoard::new(
+                        s,
+                        crate::data::memory::MemoryScope::Team,
+                        crate::views::memory::Host::Settings,
+                        String::new(),
+                        cx,
+                    )
+                }));
+                true
+            }
+            accounts::Page::Ai if self.ai.is_none() || self.models.is_none() => {
+                if self.ai.is_none() {
+                    let s = self.services.clone();
+                    self.ai = Some(cx.new(|cx| {
+                        crate::views::settings::ai_service::AiServicePanel::new(s, window, cx)
+                    }));
+                }
+                if self.models.is_none() {
+                    let s = self.services.clone();
+                    self.models = Some(cx.new(|cx| {
+                        crate::views::settings::worker_models::WorkerModelsPanel::new(s, window, cx)
+                    }));
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_lazy_panes(&self) -> (bool, bool, bool, bool) {
+        (
+            self.rules.is_some(),
+            self.memory.is_some(),
+            self.ai.is_some(),
+            self.models.is_some(),
+        )
     }
 
     /// Asks for the machine list (the first time, or when it failed), then the monitor of the
@@ -297,7 +440,8 @@ impl AdminView {
         if !self.owner || self.load == Load::Busy {
             return;
         }
-        if self.page == accounts::Page::Keys {
+        let had_selected = self.selected.is_some();
+        if self.page == accounts::Page::Keys && had_selected {
             self.fetch_secrets(cx);
         }
         self.load = Load::Busy;
@@ -327,7 +471,7 @@ impl AdminView {
                         accounts::Page::Home => this.fetch_home(cx),
                         // Opened before the first machine list: the keys had no machine
                         // to read yet, and would stay a skeleton until the next poll.
-                        accounts::Page::Keys if this.acct.secrets.is_none() => {
+                        accounts::Page::Keys if !had_selected || this.acct.secrets.is_none() => {
                             this.fetch_secrets(cx)
                         }
                         _ => {}
@@ -549,6 +693,11 @@ impl Render for AdminView {
 impl AdminView {
     /// The window's content, under the caption strip off the Mac.
     fn window_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.window_active = window.is_window_active();
+        let created = self.ensure_page_entities(self.page, window, cx);
+        if std::mem::take(&mut self.pending_page_refresh) || created {
+            self.refresh_lazy_page(self.page, created, window, cx);
+        }
         self.sync_budget_field(window, cx);
         let k = native_colors(cx);
         div()
@@ -636,14 +785,11 @@ impl AdminView {
             .map(|d| d.clis.iter().filter(|c| c.available).count() as u32)
             .unwrap_or(0);
         // One person uses the server: 团队约定 is in 设置 › 我的约定 (盯 4.12).
-        let team_memory = !self.memory.read(cx).folded();
-        let members = self
-            .services
-            .provider
-            .members()
-            .iter()
-            .filter(|x| !x.deactivated)
-            .count() as u32;
+        let team_memory = match &self.memory {
+            Some(mem) => !mem.read(cx).folded(),
+            None => self.sidebar_snap.team_memory,
+        };
+        let members = self.sidebar_snap.active_members;
         let icon = |s: Sym, on: bool| {
             sym_icon(s, SymSize::SIDEBAR, if on { k.label } else { k.secondary })
         };
@@ -715,10 +861,8 @@ impl AdminView {
                 row.into_any_element()
             })
             .collect();
-        let me = match self.services.provider.session() {
-            crate::data::SessionState::SignedIn { me, .. } => Some(me),
-            _ => None,
-        };
+        let me = self.sidebar_snap.me.clone();
+        let my_role = self.sidebar_snap.role.filter(|_| !self.sidebar_snap.solo);
         sidebar_panel(t::SIDEBAR_WIDTH, cx)
             // Flat on the window: the content panel carries the edge.
             .border_r(gpui::Pixels::ZERO)
@@ -869,9 +1013,7 @@ impl AdminView {
                     me.name.clone(),
                 );
                 // My 身份; one person alone has none to show (design-roles 3.10).
-                match crate::views::settings::my_role(&self.services)
-                    .filter(|_| !crate::views::settings::solo(&self.services))
-                {
+                match my_role {
                     Some(role) => footer.detail(team::role_word(role), cx),
                     None => footer,
                 }
@@ -1194,20 +1336,20 @@ impl AdminView {
                 return div()
                     .w_full()
                     .px(space::S8)
-                    .child(self.rules.clone())
+                    .children(self.rules.clone())
                     .into_any_element();
             }
             accounts::Page::Memory => {
                 return div()
                     .w_full()
                     .px(space::S8)
-                    .child(self.memory.clone())
+                    .children(self.memory.clone())
                     .into_any_element();
             }
             accounts::Page::Ai => {
                 return pad
-                    .child(self.ai.clone())
-                    .child(self.models.clone())
+                    .children(self.ai.clone())
+                    .children(self.models.clone())
                     .into_any_element();
             }
             accounts::Page::Activity => {
@@ -1310,4 +1452,80 @@ impl AdminView {
 /// An 8 pt state dot that sits next to its words (never alone, §2.12).
 fn dot(color: gpui::Hsla) -> gpui::Div {
     div().flex_none().size(t::SWATCH).rounded_full().bg(color)
+}
+
+#[cfg(test)]
+mod lazy_tests {
+    use std::sync::Arc;
+
+    use gpui::{TestAppContext, VisualTestContext};
+
+    use super::*;
+
+    #[gpui::test]
+    fn admin_view_lazily_builds_subpanes_only_when_visited(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let provider: Arc<dyn crate::data::ChatProvider> = crate::fake::v2::V2Samples::new();
+        let keep = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = keep.clone();
+        let window = cx
+            .update(|cx| {
+                let services = Services::new(provider, cx);
+                cx.open_window(Default::default(), move |window, cx| {
+                    let view = cx.new(|cx| AdminView::new(services, window, cx));
+                    *slot.borrow_mut() = Some(view.clone());
+                    cx.new(|cx| gpui_base::Root::new(view, window, cx))
+                })
+            })
+            .expect("admin window opens");
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        let view = keep.borrow().clone().expect("admin view");
+        view.read_with(cx, |v, _| {
+            assert_eq!(
+                v.has_lazy_panes(),
+                (false, false, false, false),
+                "Home tab opens without building Rules, Memory, AiService, or WorkerModels panes"
+            );
+            assert!(
+                !v.acct.has_inputs() && !v.usage.has_input() && !v.team.has_input(),
+                "Home tab opens without building Accounts/Keys/Usage/Members InputState entities"
+            );
+        });
+        for (page, expected) in [
+            (accounts::Page::Rules, (true, false, false, false)),
+            (accounts::Page::Memory, (true, true, false, false)),
+            (accounts::Page::Ai, (true, true, true, true)),
+        ] {
+            cx.update(|window, cx| view.update(cx, |v, cx| v.open_page(page, window, cx)));
+            cx.run_until_parked();
+            view.read_with(cx, |v, _| {
+                assert_eq!(
+                    v.has_lazy_panes(),
+                    expected,
+                    "visiting {page:?} builds only needed pane"
+                );
+                assert!(
+                    !v.acct.has_inputs() && !v.usage.has_input() && !v.team.has_input(),
+                    "visiting {page:?} still keeps other pages' InputState entities unbuilt"
+                );
+            });
+        }
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| v.open_page(accounts::Page::Members, window, cx))
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert!(v.team.has_input());
+            assert!(!v.acct.has_inputs() && !v.usage.has_input());
+        });
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| v.open_page(accounts::Page::Usage, window, cx))
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert!(v.usage.has_input());
+            assert!(!v.acct.has_inputs());
+        });
+    }
 }

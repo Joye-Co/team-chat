@@ -7,7 +7,8 @@ import type { ModelConfig } from "../../aiservice/providers";
 import { tracker, useConfig } from "../../aiservice/uses";
 import { type Decision, type DecideResult, FRONT_DESK_CHARS, decide } from "../../agent/frontdesk";
 import { CARD_PATCH_RPC } from "../../cards2";
-import { firstLine } from "../dispatch";
+import { type DispatchCtx, firstLine, formatMachinesForRouter, hasRuntime, normalizeOs, placesFor } from "../dispatch";
+import { loadMachines, loadRunner } from "../store";
 import { requestAuthors, requestText, selectLines, withSummary } from "../../context/render";
 import { teamZone } from "../../memory/consolidate";
 import { FRONT_DESK_MEMORY_BYTES, memoryIndex } from "../../memory/inject";
@@ -123,7 +124,10 @@ export abstract class DeskFront extends DeskStall {
     await this.closeAsks(m);
     switch (d.action) {
       case "dispatch":
-        return this.start(m, undefined, [], undefined, d.brief, d.newTask ? { newTask: true } : {});
+        return this.start(m, undefined, [], undefined, d.brief, {
+          ...(d.newTask ? { newTask: true } : {}),
+          ...(d.target ? { target: d.target } : {}),
+        });
       case "reply":
       case "ask": {
         if (!row.reply_message_id) {
@@ -167,6 +171,34 @@ export abstract class DeskFront extends DeskStall {
     // design-visibility 3.5: no run yet; the person is the author when the author is a person.
     const forId = await readerOf(this.env.DB, { requested_by: m.authorId, requested_for: m.authorId });
     const groups = [...(await readableGroups(this.env.DB, { group_id: m.groupId }, forId))];
+    const runner = await loadRunner(this.env.DB, botId);
+    let machinesSummary: string | undefined;
+    if (runner?.enabled) {
+      const requestedFor = m.requestedFor !== undefined ? m.requestedFor : forId;
+      const ctx: DispatchCtx = { botId, requestedFor, ...(m.fromMachine ? { fromMachine: m.fromMachine } : {}) };
+      if (ctx.requestedFor === null) {
+        const row = await this.env.DB.prepare("SELECT updated_by FROM bot_runners WHERE member_id = ?").bind(botId).first<{ updated_by: string | null }>();
+        ctx.updatedBy = row?.updated_by ?? null;
+      }
+      const all = await loadMachines(this.env);
+      const reachable = placesFor(all, runner, ctx).machines.filter((x) => x.clis === undefined || hasRuntime(x, runner.runtime));
+      const distinctOs = new Set(reachable.map((x) => normalizeOs(x.info?.os) ?? x.info?.os).filter(Boolean));
+      const hasNote = reachable.some((x) => Boolean(x.note));
+      const hasCaps = reachable.some((x) => (x.capabilities ?? x.info?.capabilities ?? []).length > 0);
+      if (reachable.length >= 2 || hasNote || distinctOs.size > 1 || hasCaps) {
+        const prev = this.sql
+          .exec<{ machine_id: string | null; runtime: string | null; session_id: string | null; external: number }>(
+            "SELECT machine_id, runtime, session_id, external FROM runs WHERE topic_id = ? AND ended_at IS NOT NULL AND kind IS NULL ORDER BY created_at DESC LIMIT 1",
+            m.topicId,
+          )
+          .toArray()[0];
+        const prevMachineId =
+          prev?.session_id && prev.machine_id && prev.runtime === runner.runtime && !prev.external
+            ? prev.machine_id
+            : undefined;
+        machinesSummary = formatMachinesForRouter(reachable, Date.now(), prevMachineId);
+      }
+    }
     const res = await decide(cfg, {
       botName: name(botId),
       role: member?.role ?? null,
@@ -176,6 +208,7 @@ export abstract class DeskFront extends DeskStall {
       request: requestText(m.body, m.ext, name),
       dm: m.dm === true,
       ...(followUp ? { followUp: true } : {}),
+      ...(machinesSummary ? { machines: machinesSummary } : {}),
       memory: await memoryIndex(this.env, {
         botId,
         groupId: m.groupId,

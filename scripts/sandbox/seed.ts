@@ -66,11 +66,12 @@ export async function seedMachine(o: SeedOptions, owner: string, ids: Record<str
   const url = o.url.replace(/\/+$/, "");
   const m = await call<{ machine: { id: string }; token: string }>(url, "POST", "/v1/machines", {
     token: owner,
-    body: { name: "runner-1", labels: ["sandbox"] },
+    body: { name: "runner-1", labels: ["sandbox"], note: "沙盒主机，用来跑开发、测试和日常巡检" },
   });
   writeSecret(join(o.out, "machine-token"), m.token);
   for (const [k, runtime] of RUNNERS) {
-    await call(url, "PUT", `/v1/bots/${ids[k]}/runner`, { token: owner, body: { runtime, labels: [], machineId: m.machine.id } });
+    const placement = k === "taro" ? { machineIds: [m.machine.id] } : { machineId: m.machine.id };
+    await call(url, "PUT", `/v1/bots/${ids[k]}/runner`, { token: owner, body: { runtime, labels: [], ...placement } });
   }
   log("machine: runner-1");
   if (!o.startMachine) return m.machine.id;
@@ -801,7 +802,7 @@ export async function seed(o: SeedOptions): Promise<Json> {
     // work for Forge runs there in his code folder. It never connects: it shows offline.
     const own = await call<{ machine: { id: string } }>(url, "POST", "/v1/machines", {
       token: tokens.xiaowang,
-      body: { name: "小王的 MacBook", labels: ["mac"], personal: true },
+      body: { name: "小王的 MacBook", labels: ["mac"], personal: true, note: "个人电脑，日常前端调试用" },
     });
     await call(url, "PUT", `/v1/machines/${own.machine.id}/bots/${ids.forge}`, {
       token: tokens.xiaowang,
