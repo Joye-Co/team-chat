@@ -354,7 +354,7 @@ impl MachinesPage {
             }
             actions::menu_items(menu, &services, &machine, may, &after, &stop)
         });
-        let facts = match m.ownership(me) {
+        let (facts, show_meta) = match m.ownership(me) {
             // Somebody else's computer: whose it is first (a member sees nothing more).
             Ownership::Theirs => {
                 let owner = m
@@ -364,19 +364,19 @@ impl MachinesPage {
                     .map(|o| crate::ui::avatar::name_beside_avatar(&o.name).to_string())
                     .unwrap_or_default();
                 // Cut down for me: whose it is, nothing about its work.
-                vec![fill(s::MACHINE_OF, &[("name", &owner)])]
+                (vec![fill(s::MACHINE_OF, &[("name", &owner)])], false)
             }
             // A member sees a team computer's name and whether it is online, nothing more.
-            Ownership::Team if !self.owner => Vec::new(),
+            Ownership::Team if !self.owner => (Vec::new(), false),
             Ownership::Mine => {
                 // What it does for me comes right after its state: the end
                 // of the line is what gets cut.
                 let mut facts = vec![machine_state(m, now)];
                 facts.extend(actions::my_bots_summary(m, &self.members));
                 facts.extend(machine_spec(m));
-                facts
+                (facts, true)
             }
-            Ownership::Team => machine_facts(m, now),
+            Ownership::Team => (machine_facts(m, now), true),
         };
         // Usable (GitHub, §3.7): the computer's own GitHub sign-in leads the description.
         let facts: Vec<String> = github_note(m)
@@ -384,15 +384,33 @@ impl MachinesPage {
             .chain(this.then(|| s::MACHINE_THIS.to_string()))
             .chain(facts)
             .collect();
-        widgets::ItemRow::new(
+        let meta_badges = show_meta.then(|| machine_badges(m)).unwrap_or_default();
+        let note = show_meta
+            .then(|| m.note.as_deref().map(str::trim).filter(|n| !n.is_empty()))
+            .flatten()
+            .map(str::to_string);
+        let mut row = widgets::ItemRow::new(
             ElementId::Name(format!("machine-{}", m.id).into()),
             m.name.clone(),
         )
         .media(widgets::icon_box_28(machine_glyph(m), cx))
         .facts(facts)
         .value(badge)
-        .menu(more)
-        .into_any_element()
+        .menu(more);
+        if !meta_badges.is_empty() {
+            row = row.title_lead(div().flex().items_center().gap(tokens::space::S4).children(
+                meta_badges.into_iter().map(|label| {
+                    crate::ui::native::Badge::new(label)
+                        .secondary()
+                        .on_group()
+                        .dense()
+                }),
+            ));
+        }
+        if let Some(note) = note {
+            row = row.note(note);
+        }
+        row.into_any_element()
     }
 
     /// 添加电脑 from a section's header: `only_me` starts the sheet on the section's owner.
@@ -788,20 +806,71 @@ fn machine_state(m: &MachineInfo, now: chrono::DateTime<chrono::Local>) -> Strin
     }
 }
 
-/// What a computer is: the version, the OS, then the other tags. Its limit is
-/// in the row's ⋯ menu.
+/// What a computer is: the version, the OS (when not already shown as a badge), then the
+/// other tags. Its limit is in the row's ⋯ menu.
 fn machine_spec(m: &MachineInfo) -> Vec<String> {
     let mut facts: Vec<String> = Vec::new();
     if let Some(v) = &m.version {
         facts.push(fill(s::MACHINE_VERSION, &[("v", v)]));
     }
+    let has_os_badge = machine_os_label(m).is_some();
     let (os, tags): (Vec<&String>, Vec<&String>) = m.labels.iter().partition(|l| os_tag(l));
-    facts.extend(os.into_iter().map(|l| tag_text(l)));
+    if !has_os_badge {
+        facts.extend(os.into_iter().map(|l| tag_text(l)));
+    }
     let tags: Vec<String> = tags.into_iter().map(|l| tag_text(l)).collect();
     if !tags.is_empty() {
         facts.push(tags.join("、"));
     }
     facts
+}
+
+/// Plain Chinese OS name of `m`, from `m.os` or falling back to an OS label.
+pub(crate) fn machine_os_label(m: &MachineInfo) -> Option<String> {
+    if let Some(os) = m.os.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(match os.to_ascii_lowercase().as_str() {
+            "mac" | "macos" | "darwin" | "osx" => s::MACHINE_TAG_MAC.to_string(),
+            "linux" => s::MACHINE_TAG_LINUX.to_string(),
+            "windows" | "win" | "win32" => s::MACHINE_TAG_WINDOWS.to_string(),
+            _ => os.to_string(),
+        });
+    }
+    m.labels.iter().find(|l| os_tag(l)).map(|l| tag_text(l))
+}
+
+/// Plain Chinese capability label for a reported host capability token.
+pub(crate) fn capability_label(cap: &str) -> String {
+    match cap.trim().to_ascii_lowercase().as_str() {
+        "sudo" => s::MACHINE_CAP_SUDO.to_string(),
+        "docker" => s::MACHINE_CAP_DOCKER.to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Plain Chinese badges for a computer row: OS, execution mode (when known), and host capabilities.
+pub(crate) fn machine_badges(m: &MachineInfo) -> Vec<String> {
+    let mut badges = Vec::new();
+    if let Some(os) = machine_os_label(m) {
+        badges.push(os);
+    }
+    if m.is_vm {
+        badges.push(s::MACHINE_MODE_VM.to_string());
+    } else if m.os.is_some() {
+        badges.push(s::MACHINE_MODE_HOST.to_string());
+    }
+    for cap in &m.capabilities {
+        let label = capability_label(cap);
+        if !label.is_empty() && !badges.iter().any(|b| b == &label) {
+            badges.push(label);
+        }
+    }
+    badges
+}
+
+/// Compact plain-Chinese summary of OS, execution mode, and capabilities (e.g. `Linux · 直接运行 · 完整权限`).
+pub(crate) fn machine_summary_meta(m: &MachineInfo) -> Option<String> {
+    let badges = machine_badges(m);
+    (!badges.is_empty()).then(|| badges.join(" · "))
 }
 
 /// A tag that names the operating system.
@@ -834,6 +903,7 @@ fn tag_text(label: &str) -> String {
 /// any other Mac `desktopcomputer`. The cloud glyph is only for 云端.
 pub(crate) fn machine_glyph(m: &MachineInfo) -> Sym {
     let words: Vec<String> = std::iter::once(m.name.to_lowercase())
+        .chain(m.os.iter().map(|o| o.to_lowercase()))
         .chain(m.labels.iter().map(|l| l.to_lowercase()))
         .collect();
     let has = |keys: &[&str]| words.iter().any(|w| keys.iter().any(|k| w.contains(k)));
@@ -1517,5 +1587,43 @@ mod tests {
         assert_eq!(tag_text("ios-simulator"), "iOS 模拟器");
         // A tag the owner made up stays as typed.
         assert_eq!(tag_text("xcode-16"), "xcode-16");
+    }
+
+    #[test]
+    fn machine_badges_use_plain_chinese_labels() {
+        let vm = MachineInfo {
+            id: "v".into(),
+            name: "mac-mini".into(),
+            os: Some("macos".into()),
+            is_vm: true,
+            ..Default::default()
+        };
+        assert_eq!(machine_badges(&vm), ["macOS", s::MACHINE_MODE_VM]);
+        assert_eq!(
+            machine_summary_meta(&vm).as_deref(),
+            Some("macOS · 独立隔离")
+        );
+
+        let host = MachineInfo {
+            id: "h".into(),
+            name: "lin-vps".into(),
+            os: Some("linux".into()),
+            is_vm: false,
+            capabilities: vec!["sudo".into(), "docker".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            machine_badges(&host),
+            [
+                "Linux",
+                s::MACHINE_MODE_HOST,
+                s::MACHINE_CAP_SUDO,
+                s::MACHINE_CAP_DOCKER
+            ]
+        );
+        assert_eq!(
+            machine_summary_meta(&host).as_deref(),
+            Some("Linux · 直接运行 · 完整权限 · 容器")
+        );
     }
 }

@@ -284,20 +284,36 @@ impl AdminView {
     ) -> AnyElement {
         let k = native_colors(cx);
         let d = self.fleet.monitors.get(&x.id);
-        let os = d.and_then(|d| d.machine.os.clone());
-        let vm = d.is_some_and(|d| {
-            d.capacity.slots > 0 && d.host.is_some() && d.runs.iter().any(|r| r.boot_ms.is_some())
-        }) || x.labels.iter().any(|l| l == "vm");
+        let os = d
+            .and_then(|d| d.machine.os.clone())
+            .or_else(|| x.os.clone());
+        let vm = x.is_vm
+            || d.is_some_and(|d| {
+                d.capacity.slots > 0
+                    && d.host.is_some()
+                    && d.runs.iter().any(|r| r.boot_ms.is_some())
+            });
         let kind = if vm {
             m::FLEET_KIND_VM
         } else {
             m::FLEET_KIND_LOCAL
         };
+        let caps: Vec<String> = x
+            .capabilities
+            .iter()
+            .map(|c| crate::views::settings::machines::capability_label(c))
+            .filter(|c| !c.is_empty())
+            .collect();
         let meta = match os.as_deref() {
             Some("linux") => format!("Linux · {kind}"),
             Some("macos") => format!("macOS · {kind}"),
             Some(o) => format!("{o} · {kind}"),
             None => kind.to_string(),
+        };
+        let meta = if caps.is_empty() {
+            meta
+        } else {
+            format!("{meta} · {}", caps.join(" · "))
         };
         // Whose it is, once more than one person uses the server (design-roles 3.9).
         let me = crate::views::settings::my_id(&self.services);
@@ -520,7 +536,22 @@ impl AdminView {
                                         )))
                                     }),
                             )
-                            .child(TruncText::new(meta).n_footnote().text_color(k.secondary)),
+                            .child(TruncText::new(meta).n_footnote().text_color(k.secondary))
+                            .when_some(
+                                x.note
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|n| !n.is_empty())
+                                    .map(str::to_string),
+                                |d, note| {
+                                    d.child(
+                                        TruncText::new(note)
+                                            .id(SharedString::from(format!("fleet-note-{}", x.id)))
+                                            .n_footnote()
+                                            .text_color(k.secondary),
+                                    )
+                                },
+                            ),
                     )
                     .child(StatusBadge::new(badge, word))
                     .child(more),

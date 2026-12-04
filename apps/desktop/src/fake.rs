@@ -2199,6 +2199,10 @@ impl ChatProvider for FakeProvider {
         self.rename_machine_fake(machine_id, name)
     }
 
+    fn set_machine_note(&self, machine_id: &str, note: Option<String>) -> AdminReply<MachineInfo> {
+        self.set_machine_note_fake(machine_id, note)
+    }
+
     fn set_machine_owner(&self, machine_id: &str, mine: bool) -> AdminReply<MachineInfo> {
         self.set_machine_owner_fake(machine_id, mine)
     }

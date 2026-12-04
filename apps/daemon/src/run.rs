@@ -104,6 +104,42 @@ in the foreground before you finish, never in the background."
     )
 }
 
+/// What a CLI must know about a run executing directly on a persistent host (when `[vm]` is absent).
+pub fn host_note(os: &str, capabilities: &[String]) -> Option<String> {
+    let os = os.trim();
+    if os.is_empty() {
+        return None;
+    }
+    let has_sudo = capabilities.iter().any(|c| c == "sudo");
+    let has_docker = capabilities.iter().any(|c| c == "docker");
+    let sudo_line = if has_sudo {
+        "Passwordless `sudo` (`sudo -n`) is available for installing system packages and \
+managing services."
+    } else {
+        "Passwordless `sudo` is not available."
+    };
+    let docker_line = if has_docker {
+        "Docker (`docker`) is available on this host."
+    } else {
+        "Docker (`docker`) is not available on this host."
+    };
+    let extra: Vec<&str> = capabilities
+        .iter()
+        .map(String::as_str)
+        .filter(|c| *c != "sudo" && *c != "docker")
+        .collect();
+    let extra_line = if extra.is_empty() {
+        String::new()
+    } else {
+        format!(" Additional host capabilities: {}.", extra.join(", "))
+    };
+    Some(format!(
+        "You are running directly on a persistent {os} host (not in a virtual machine). \
+Installed packages, services, and system edits persist on this host across runs, so keep \
+system changes clean and intentional. {sudo_line} {docker_line}{extra_line}"
+    ))
+}
+
 /// How long a VM run's sign-in must last: the run's limit (2 hours when the server sets none)
 /// and half an hour more.
 pub fn vm_run_need(a: &RunAssign) -> Duration {
@@ -444,6 +480,8 @@ pub struct RunCtx {
     /// The daemon reported this run's CLI as one whose runs stop at gated commands
     /// (`CliInfo.gates`, [`crate::gates::reported_for`]).
     pub gated: bool,
+    /// Host capabilities detected when running directly on the host (`cfg.vm.is_none()`).
+    pub capabilities: Vec<String>,
 }
 
 /// The `chat-run` transport of one run. Dropping it removes the socket or the folder.
@@ -551,6 +589,7 @@ pub async fn supervise(ctx: RunCtx) {
         keys,
         ask_keys,
         gated,
+        capabilities,
     } = ctx;
     let run_id = assign.run_id.clone();
     let started = Instant::now();
@@ -807,6 +846,10 @@ pub async fn supervise(ctx: RunCtx) {
                         toolchain_missing.as_deref(),
                     )
                 }),
+                cfg.vm
+                    .is_none()
+                    .then(|| host_note(std::env::consts::OS, &capabilities))
+                    .flatten(),
                 github
                     .as_ref()
                     .filter(|_| !aside)
@@ -1439,6 +1482,48 @@ mod tests {
         assert_eq!(vm_run_need(&a), Duration::from_secs(9000));
         a.max_duration_ms = Some(600_000);
         assert_eq!(vm_run_need(&a), Duration::from_secs(2400));
+    }
+
+    #[test]
+    fn a_direct_host_run_is_told_about_persistence_and_capabilities() {
+        assert_eq!(host_note("", &[]), None);
+
+        let both = host_note("linux", &["docker".into(), "sudo".into()]).unwrap();
+        assert!(both.contains("persistent linux host"), "{both}");
+        assert!(both.contains("persist on this host"), "{both}");
+        assert!(
+            both.contains("Passwordless `sudo` (`sudo -n`) is available"),
+            "{both}"
+        );
+        assert!(
+            both.contains("Docker (`docker`) is available on this host"),
+            "{both}"
+        );
+
+        let none = host_note("linux", &[]).unwrap();
+        assert!(none.contains("persistent linux host"), "{none}");
+        assert!(
+            none.contains("Passwordless `sudo` is not available"),
+            "{none}"
+        );
+        assert!(
+            none.contains("Docker (`docker`) is not available on this host"),
+            "{none}"
+        );
+
+        let docker_only = host_note("macos", &["docker".into()]).unwrap();
+        assert!(
+            docker_only.contains("persistent macos host"),
+            "{docker_only}"
+        );
+        assert!(
+            docker_only.contains("Passwordless `sudo` is not available"),
+            "{docker_only}"
+        );
+        assert!(
+            docker_only.contains("Docker (`docker`) is available on this host"),
+            "{docker_only}"
+        );
     }
 
     /// 存 3.6: the CLI's own memory is off in every run of every kind, side chats too; neither

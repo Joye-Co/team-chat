@@ -51,6 +51,7 @@ async fn run(c: &mut Ctx) -> Result<()> {
             labels: Some(vec![label.clone()]),
             personal: None,
             owner_id: None,
+            note: None,
         })
         .await
         .context("create machine")?;

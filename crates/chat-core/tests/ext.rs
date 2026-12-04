@@ -1561,6 +1561,7 @@ async fn machine_ownership_requests_reach_the_server_as_written() {
                 owner: None,
                 vm: None,
                 parallel_runs: None,
+                note: None,
             },
         )
         .await
@@ -1574,6 +1575,7 @@ async fn machine_ownership_requests_reach_the_server_as_written() {
             owner: Some(None),
             vm: None,
             parallel_runs: None,
+            note: None,
         },
     )
     .await
@@ -1585,6 +1587,7 @@ async fn machine_ownership_requests_reach_the_server_as_written() {
             owner: Some(Some(MACHINE_OWNER_ME.into())),
             vm: None,
             parallel_runs: None,
+            note: None,
         },
     )
     .await

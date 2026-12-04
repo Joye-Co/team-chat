@@ -2,7 +2,7 @@
 // status events in the group log and the run log. See docs/protocol.md, "Bot runs".
 import { z } from "zod";
 import { eventBase, Id, Millis, Name, Seq } from "./common.ts";
-import { AcceptanceItem, CliInfo, Effort, Health, Labels, MAX_ACCEPTANCE_ITEMS, MachineFeature, MachineGithub, RunFailure, VmSize, RunLogEntry, Usage } from "./machine.ts";
+import { AcceptanceItem, CliInfo, Effort, Health, Labels, MAX_ACCEPTANCE_ITEMS, MachineCapabilities, MachineFeature, MachineGithub, RunFailure, RunLogEntry, Usage, VmSize } from "./machine.ts";
 import { RunPlan } from "./plan.ts";
 import { Artifact, ArtifactVersion } from "./files.ts";
 import { GroupDecision, RecordedDecision } from "./card2.ts";
@@ -352,6 +352,9 @@ export const RunnerRepo = z
 
 const EnvName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,127}$/);
 
+/** Max machines in `BotRunner.machineIds` / `SetBotRunnerRequest.machineIds`. */
+export const MAX_RUNNER_MACHINE_IDS = 32;
+
 /** `PUT /v1/bots/:id/runner` (owner). Makes the bot runner-backed. */
 export const SetBotRunnerRequest = z.object({
   /** A runtime name that machines report in `hello.clis[].runtime`, e.g. "codex" or "claude". */
@@ -370,6 +373,8 @@ export const SetBotRunnerRequest = z.object({
   /** 1.2.2: the one machine that runs this bot (labels then do not count). Absent keeps the
    * stored machine; null lets any machine with the labels run it. */
   machineId: Id.nullable().optional(),
+  /** Machine pool that runs this bot (max 32). Absent keeps the stored pool; null or [] clears it. */
+  machineIds: z.array(Id).max(MAX_RUNNER_MACHINE_IDS).nullable().optional(),
 });
 export type SetBotRunnerRequest = z.infer<typeof SetBotRunnerRequest>;
 
@@ -387,6 +392,8 @@ export const BotRunner = z.object({
   updatedAt: Millis,
   /** 1.2.2: the one machine that runs this bot; absent = any machine with the labels. */
   machineId: Id.optional(),
+  /** Machine pool that runs this bot (max 32); absent = none. */
+  machineIds: z.array(Id).max(MAX_RUNNER_MACHINE_IDS).optional(),
 });
 export type BotRunner = z.infer<typeof BotRunner>;
 
@@ -409,6 +416,8 @@ export const MACHINE_UNHEALTHY = ["heartbeat", "disk"] as const;
 
 /** The most runs a machine may be set to do at once (`Machine.parallelRuns`). */
 export const MAX_PARALLEL_RUNS = 100;
+/** Max characters of `Machine.note`. */
+export const MAX_MACHINE_NOTE_CHARS = 300;
 
 export const Machine = z.object({
   id: Id,
@@ -455,6 +464,10 @@ export const Machine = z.object({
   github: MachineGithub.optional(),
   /** Usable: the VM size an admin set for this machine's runs; absent = the daemon's own `[vm]`. */
   vm: VmSize.optional(),
+  /** Owner note about the machine (max 300 chars). */
+  note: z.string().max(MAX_MACHINE_NOTE_CHARS).optional(),
+  /** Host capabilities reported by the daemon (`hello.machine.capabilities`), e.g. "sudo", "docker". */
+  capabilities: MachineCapabilities.optional(),
 });
 export type Machine = z.infer<typeof Machine>;
 
@@ -466,9 +479,11 @@ export const CreateMachineRequest = z.object({
   personal: z.boolean().optional(),
   /** Usable: admins only, the person the new machine belongs to (implies personal). */
   ownerId: Id.optional(),
+  /** Optional note about the machine (max 300 chars). */
+  note: z.string().max(MAX_MACHINE_NOTE_CHARS).optional(),
 });
 export type CreateMachineRequest = z.infer<typeof CreateMachineRequest>;
-/** `PATCH /v1/machines/:id` (usable): rename it, or move it between the team and me. At least one field. */
+/** `PATCH /v1/machines/:id` (usable): rename it, update its note/parallel runs, or move it between the team and me. At least one field. */
 export const UpdateMachineRequest = z
   .object({
     name: Name.optional(),
@@ -478,10 +493,16 @@ export const UpdateMachineRequest = z
     vm: VmSize.nullable().optional(),
     /** How many runs it may do at once; null = what the daemon's config says. */
     parallelRuns: z.int().min(1).max(MAX_PARALLEL_RUNS).nullable().optional(),
+    /** Optional note about the machine (max 300 chars); null clears it. */
+    note: z.string().max(MAX_MACHINE_NOTE_CHARS).nullable().optional(),
   })
-  .refine((r) => r.name !== undefined || r.owner !== undefined || r.vm !== undefined || r.parallelRuns !== undefined, {
-    message: "name, owner, vm or parallelRuns is required",
-  });
+  .refine(
+    (r) =>
+      r.name !== undefined || r.owner !== undefined || r.vm !== undefined || r.parallelRuns !== undefined || r.note !== undefined,
+    {
+      message: "name, owner, vm, parallelRuns or note is required",
+    },
+  );
 export type UpdateMachineRequest = z.infer<typeof UpdateMachineRequest>;
 /** `PUT /v1/machines/:id/bots/:botId` (the machine's owner, usable). Response: `Machine`. */
 export const SetMachineBotRequest = z.object({

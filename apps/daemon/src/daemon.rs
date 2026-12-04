@@ -140,9 +140,22 @@ fn interrupted_by_stop(d: &mut RunDone, resumed: Option<&str>) {
 /// `run.resume.note` limit (docs/machine-protocol.md).
 const MAX_RESUME_NOTE: usize = 2000;
 
+fn hello_capabilities(vm_enabled: bool, caps: &[String]) -> Option<Vec<String>> {
+    if vm_enabled {
+        return None;
+    }
+    let normalized = crate::sys::normalize_capabilities(caps);
+    (!normalized.is_empty()).then_some(normalized)
+}
+
 enum LinkEvent {
-    /// The link is up, with the CLIs found for its `hello`.
-    Up(u64, mpsc::UnboundedSender<String>, Vec<CliInfo>),
+    /// The link is up, with the CLIs and host capabilities found for its `hello`.
+    Up(
+        u64,
+        mpsc::UnboundedSender<String>,
+        Vec<CliInfo>,
+        Vec<String>,
+    ),
     Frame(u64, String),
     Closed(u64, String),
 }
@@ -184,6 +197,8 @@ pub struct Daemon {
     redactor: Arc<crate::redact::Redactor>,
     /// The CLIs of the last `hello`; a run's effort must be one its CLI reported there.
     clis: Vec<CliInfo>,
+    /// Host capabilities probed at connect when `cfg.vm.is_none()`.
+    capabilities: Vec<String>,
     runs: HashMap<String, RunEntry>,
     recent: VecDeque<String>,
     recent_set: HashSet<String>,
@@ -247,6 +262,7 @@ pub async fn run(cfg: Config, shutdown: impl Future<Output = ()>) -> Result<(), 
         token: Arc::new(token),
         redactor,
         clis: vec![],
+        capabilities: vec![],
         runs: HashMap::new(),
         recent: VecDeque::new(),
         recent_set: HashSet::new(),
@@ -608,9 +624,12 @@ impl Daemon {
         let tx = self.link_tx.clone();
         let cfg = self.cfg.clone();
         tokio::spawn(async move {
-            // Each hello reports what the CLIs can run now (feature `effort`): asked before the
-            // link opens, so the server never waits for the hello.
-            let clis = health::discover_clis(&cfg).await;
+            // Each hello reports what the CLIs can run now (feature `effort`) and host
+            // capabilities: asked before the link opens, so the server never waits for the hello.
+            let (clis, capabilities) = tokio::join!(
+                health::discover_clis(&cfg),
+                crate::sys::host_capabilities(cfg.vm.is_some()),
+            );
             let mut req = match url.as_str().into_client_request() {
                 Ok(r) => r,
                 Err(e) => {
@@ -641,7 +660,7 @@ impl Daemon {
             };
             let (mut sink, mut stream) = ws.split();
             let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
-            let _ = tx.send(LinkEvent::Up(epoch, out_tx, clis));
+            let _ = tx.send(LinkEvent::Up(epoch, out_tx, clis, capabilities));
             let writer = tokio::spawn(async move {
                 while let Some(s) = out_rx.recv().await {
                     if sink.send(Message::text(s)).await.is_err() {
@@ -695,9 +714,10 @@ impl Daemon {
 
     fn on_link(&mut self, ev: LinkEvent) {
         match ev {
-            LinkEvent::Up(epoch, tx, clis) if epoch == self.epoch => {
+            LinkEvent::Up(epoch, tx, clis, capabilities) if epoch == self.epoch => {
                 self.connecting = false;
                 self.clis = clis;
+                self.capabilities = capabilities;
                 self.link = Some(tx);
                 self.last_rx = Instant::now();
                 let hello = Up::Hello {
@@ -718,6 +738,7 @@ impl Daemon {
                         public_key: self.machine_key.as_ref().map(|k| k.public_b64()),
                         // Feature "github": a run in a VM never has the machine's own sign-ins.
                         runs_in: Some(if self.cfg.vm.is_some() { "vm" } else { "host" }.into()),
+                        capabilities: hello_capabilities(self.cfg.vm.is_some(), &self.capabilities),
                     },
                     clis: self.clis.clone(),
                     health: health::health(&self.cfg, self.active_count()),
@@ -1104,6 +1125,7 @@ impl Daemon {
             .any(|c| c.runtime == a.runtime && c.gates == Some(true));
         tokio::spawn(crate::run::supervise(RunCtx {
             gated,
+            capabilities: self.capabilities.clone(),
             cfg: self.cfg.clone(),
             token: self.token.clone(),
             assign: a,
@@ -1584,6 +1606,16 @@ mod tests {
             assert_eq!(f.iter().any(|x| x == feature::TAKEOVER_ISOLATED), vm);
             assert_eq!(f.iter().any(|x| x == feature::ACCOUNTS), keyed);
         }
+    }
+
+    #[test]
+    fn hello_capabilities_omits_empty_and_vm_hosts() {
+        assert_eq!(hello_capabilities(true, &["sudo".into()]), None);
+        assert_eq!(hello_capabilities(false, &[]), None);
+        assert_eq!(
+            hello_capabilities(false, &["sudo".into(), "docker".into(), "sudo".into()]),
+            Some(vec!["docker".into(), "sudo".into()])
+        );
     }
 
     /// A run the daemon's own stop interrupted ends as `daemon restarted`, with the session it

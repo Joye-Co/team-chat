@@ -980,6 +980,9 @@ pub struct RunnerRepo {
     pub path: Option<String>,
 }
 
+/// Max machines in `BotRunner::machine_ids` / `SetBotRunnerRequest::machine_ids`.
+pub const MAX_RUNNER_MACHINE_IDS: usize = 32;
+
 /// `PUT /v1/bots/:id/runner` (owner)
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1036,6 +1039,14 @@ pub struct SetBotRunnerRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub machine_id: Option<Option<String>>,
+    /// Machine pool that runs this bot (max [`MAX_RUNNER_MACHINE_IDS`]). Absent keeps the stored
+    /// pool; `Some(None)` (`null`) or `Some(Some([]))` clears it.
+    #[serde(
+        default,
+        deserialize_with = "nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub machine_ids: Option<Option<Vec<String>>>,
 }
 
 impl SetBotRunnerRequest {
@@ -1058,6 +1069,15 @@ impl SetBotRunnerRequest {
                 "effort",
                 "lower-case letters, digits, _ and -, 1..32 characters",
             );
+        }
+        if let Some(Some(ids)) = &self.machine_ids {
+            if ids.len() > MAX_RUNNER_MACHINE_IDS {
+                return fail(
+                    "machineIds",
+                    format!("at most {MAX_RUNNER_MACHINE_IDS} machines"),
+                );
+            }
+            crate::limits::check_ids("machineIds", ids)?;
         }
         Ok(())
     }
@@ -1104,6 +1124,13 @@ pub struct BotRunner {
         skip_serializing_if = "Option::is_none"
     )]
     pub machine_id: Option<String>,
+    /// Machine pool that runs this bot (max [`MAX_RUNNER_MACHINE_IDS`]); absent = none.
+    #[serde(
+        default,
+        deserialize_with = "non_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub machine_ids: Option<Vec<String>>,
 }
 
 /// `Machine.unhealthy` values (机 5.6).
@@ -1233,10 +1260,26 @@ pub struct Machine {
         skip_serializing_if = "Option::is_none"
     )]
     pub vm: Option<crate::machine::VmSize>,
+    /// Owner note about the machine (at most [`MAX_MACHINE_NOTE_CHARS`] characters).
+    #[serde(
+        default,
+        deserialize_with = "non_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub note: Option<String>,
+    /// Host capabilities reported by the daemon (`hello.machine.capabilities`), e.g. `"sudo"`, `"docker"`.
+    #[serde(
+        default,
+        deserialize_with = "non_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub capabilities: Option<Vec<String>>,
 }
 
 /// Usable: at most this many AI members on one personal machine.
 pub const MAX_PERSONAL_BOTS: usize = 200;
+/// Max characters of `Machine::note`.
+pub const MAX_MACHINE_NOTE_CHARS: usize = 300;
 
 /// Usable: an AI member whose work for the machine's owner runs on that machine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1277,6 +1320,13 @@ pub struct CreateMachineRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub owner_id: Option<String>,
+    /// Optional note about the machine (at most [`MAX_MACHINE_NOTE_CHARS`] characters).
+    #[serde(
+        default,
+        deserialize_with = "non_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub note: Option<String>,
 }
 
 impl CreateMachineRequest {
@@ -1285,6 +1335,9 @@ impl CreateMachineRequest {
         if let Some(l) = &self.labels {
             check_labels("labels", l)?;
         }
+        if let Some(n) = &self.note {
+            check_chars("note", n, 0, MAX_MACHINE_NOTE_CHARS)?;
+        }
         Ok(())
     }
 }
@@ -1292,7 +1345,7 @@ impl CreateMachineRequest {
 /// Usable: `UpdateMachineRequest.owner = "me"`.
 pub const MACHINE_OWNER_ME: &str = "me";
 
-/// `PATCH /v1/machines/:id` (usable): rename it, or move it between the team and me.
+/// `PATCH /v1/machines/:id` (usable): rename it, update its note/parallel runs, or move it between the team and me.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateMachineRequest {
@@ -1324,6 +1377,14 @@ pub struct UpdateMachineRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub parallel_runs: Option<Option<u32>>,
+    /// Optional note about the machine, 0..=[`MAX_MACHINE_NOTE_CHARS`] characters; `Some(None)`
+    /// (`null`) clears it.
+    #[serde(
+        default,
+        deserialize_with = "nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub note: Option<Option<String>>,
 }
 
 /// The most runs a machine may be set to do at once (`Machine.parallelRuns`).
@@ -1335,8 +1396,9 @@ impl UpdateMachineRequest {
             && self.owner.is_none()
             && self.vm.is_none()
             && self.parallel_runs.is_none()
+            && self.note.is_none()
         {
-            return fail("name", "name, owner, vm or parallelRuns is required");
+            return fail("name", "name, owner, vm, parallelRuns or note is required");
         }
         if let Some(Some(v)) = &self.vm {
             v.validate()?;
@@ -1353,6 +1415,9 @@ impl UpdateMachineRequest {
             && o != MACHINE_OWNER_ME
         {
             return fail("owner", "owner is \"me\" or null");
+        }
+        if let Some(Some(n)) = &self.note {
+            check_chars("note", n, 0, MAX_MACHINE_NOTE_CHARS)?;
         }
         Ok(())
     }

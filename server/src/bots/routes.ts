@@ -202,12 +202,13 @@ export function registerBotRoutes(): void {
       const req = await body(SetBotRunnerRequest);
       const a = auth as AuthContext;
       const bot = await requireBotFor(env.DB, a, params.id);
-      const stored = await env.DB.prepare("SELECT machine_id FROM bot_runners WHERE member_id = ?")
+      const stored = await env.DB.prepare("SELECT machine_id, machine_ids FROM bot_runners WHERE member_id = ?")
         .bind(params.id)
-        .first<{ machine_id: string | null }>();
+        .first<{ machine_id: string | null; machine_ids: string | null }>();
       const machineId = req.machineId === undefined ? (stored?.machine_id ?? null) : req.machineId;
+      const hasPool = req.machineIds === undefined ? Boolean(stored?.machine_ids && stored.machine_ids !== "[]") : Boolean(req.machineIds?.length);
       // design-personal-ai: an AI member of someone's own runs only on that person's machines.
-      if (bot.owner_id && !machineId) {
+      if (bot.owner_id && !machineId && !hasPool) {
         throw new ApiError("invalid", "an AI member of someone's own runs on one of his computers", "bot.own_needs_machine");
       }
       if (machineId) {
@@ -225,20 +226,71 @@ export function registerBotRoutes(): void {
           throw new ApiError("forbidden", "only its owner places an AI member on a personal machine", "machine.not_yours");
         }
       }
+      let machineIdsToStore: string[] | null | undefined;
+      if (req.machineIds !== undefined) {
+        const deduped = req.machineIds ? [...new Set(req.machineIds)] : [];
+        machineIdsToStore = deduped.length > 0 ? deduped : null;
+      }
+      if (machineIdsToStore && machineIdsToStore.length > 0) {
+        const placeholders = machineIdsToStore.map(() => "?").join(",");
+        const found = await env.DB.prepare(
+          `SELECT id, owner_id FROM machines WHERE id IN (${placeholders}) AND revoked_at IS NULL`,
+        )
+          .bind(...machineIdsToStore)
+          .all<{ id: string; owner_id: string | null }>();
+        const byId = new Map(found.results.map((r) => [r.id, r]));
+        let storedIds: Set<string> | null = null;
+        for (const mid of machineIdsToStore) {
+          const m = byId.get(mid);
+          if (!m) throw new ApiError("not_found", "machine not found");
+          if (bot.owner_id) {
+            if (m.owner_id !== bot.owner_id) {
+              throw new ApiError("forbidden", "an AI member of someone's own runs only on his computers", "machine.not_yours");
+            }
+            continue;
+          }
+          if (m.owner_id && m.owner_id !== a.memberId) {
+            if (!storedIds) {
+              const stored = await env.DB.prepare("SELECT machine_id, machine_ids FROM bot_runners WHERE member_id = ?")
+                .bind(params.id)
+                .first<{ machine_id: string | null; machine_ids: string | null }>();
+              storedIds = new Set<string>();
+              if (stored?.machine_id) storedIds.add(stored.machine_id);
+              if (stored?.machine_ids) {
+                try {
+                  const arr = JSON.parse(stored.machine_ids) as unknown;
+                  if (Array.isArray(arr)) for (const x of arr) if (typeof x === "string") storedIds.add(x);
+                } catch {
+                  // ignore malformed JSON
+                }
+              }
+            }
+            if (!storedIds.has(mid)) {
+              throw new ApiError("forbidden", "only its owner places an AI member on a personal machine", "machine.not_yours");
+            }
+          }
+        }
+      }
       const now = Date.now();
-      // machineId: absent keeps the stored machine (clients before 1.2.2 send none), null clears.
-      const keepMachine = req.machineId === undefined ? 1 : 0;
+      const clearingLegacyMachine = Boolean(machineIdsToStore && machineIdsToStore.length > 0 && req.machineId === undefined);
+      // machineId: absent keeps the stored machine (clients before 1.2.2 send none), null clears;
+      // setting a non-empty machineIds pool without machineId clears legacy machine_id so the pool takes effect.
+      const keepMachine = req.machineId === undefined && !clearingLegacyMachine ? 1 : 0;
+      const nextMachineId = clearingLegacyMachine ? null : (req.machineId ?? null);
+      const keepMachineIds = req.machineIds === undefined ? 1 : 0;
+      const nextMachineIds = machineIdsToStore ? JSON.stringify(machineIdsToStore) : null;
       // effort: the same rule (absent keeps, null clears).
       const keepEffort = req.effort === undefined ? 1 : 0;
       await env.DB.batch([
         env.DB.prepare(
-          `INSERT INTO bot_runners (member_id, runtime, labels, repo_url, repo_path, base_branch, model, env_allowlist, enabled, updated_by, updated_at, machine_id, effort)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `INSERT INTO bot_runners (member_id, runtime, labels, repo_url, repo_path, base_branch, model, env_allowlist, enabled, updated_by, updated_at, machine_id, machine_ids, effort)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT (member_id) DO UPDATE SET runtime = excluded.runtime, labels = excluded.labels,
              repo_url = excluded.repo_url, repo_path = excluded.repo_path, base_branch = excluded.base_branch,
              model = excluded.model, env_allowlist = excluded.env_allowlist, enabled = excluded.enabled,
              updated_by = excluded.updated_by, updated_at = excluded.updated_at,
              machine_id = CASE WHEN ? = 1 THEN bot_runners.machine_id ELSE excluded.machine_id END,
+             machine_ids = CASE WHEN ? = 1 THEN bot_runners.machine_ids ELSE excluded.machine_ids END,
              effort = CASE WHEN ? = 1 THEN bot_runners.effort ELSE excluded.effort END`,
         ).bind(
           params.id,
@@ -252,9 +304,11 @@ export function registerBotRoutes(): void {
           req.enabled === false ? 0 : 1,
           a.memberId,
           now,
-          req.machineId ?? null,
+          nextMachineId,
+          nextMachineIds,
           req.effort ?? null,
           keepMachine,
+          keepMachineIds,
           keepEffort,
         ),
         auditStatement(env.DB, a, { action: "bot.runner.set", target: params.id, details: { ...req } }, now),
@@ -321,14 +375,15 @@ export function registerBotRoutes(): void {
       const id = ulid(now);
       const token = newMachineToken();
       const labels = [...new Set(req.labels ?? [])].sort();
+      const note = req.note ? req.note : null;
       await env.DB.batch([
         env.DB.prepare(
-          "INSERT INTO machines (id, name, labels, token_hash, created_by, created_at, owner_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        ).bind(id, req.name, JSON.stringify(labels), await sha256Hex(token), a.memberId, now, ownerId),
+          "INSERT INTO machines (id, name, labels, token_hash, created_by, created_at, owner_id, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        ).bind(id, req.name, JSON.stringify(labels), await sha256Hex(token), a.memberId, now, ownerId, note),
         auditStatement(
           env.DB,
           a,
-          { action: "machine.create", target: id, details: { name: req.name, labels, ...(personal ? { personal: true } : {}), ...(req.ownerId ? { ownerId } : {}) } },
+          { action: "machine.create", target: id, details: { name: req.name, labels, ...(personal ? { personal: true } : {}), ...(req.ownerId ? { ownerId } : {}), ...(note ? { note } : {}) } },
           now,
         ),
       ]);
@@ -340,6 +395,7 @@ export function registerBotRoutes(): void {
           revoked: false,
           connected: false,
           runningRuns: [],
+          ...(note ? { note } : {}),
           ...(ownerId ? { ownerId, personalBots: new Map() } : {}),
         },
         a.memberId,
@@ -369,7 +425,7 @@ export function registerBotRoutes(): void {
       // design-personal-ai: the VM size is an admin's call on every computer, also one that is
       // someone's own (the host it runs on is the team's).
       if (req.vm !== undefined && a.member.level !== "owner") throw new ApiError("forbidden", "only an admin sets the VM size", "machine.team_admin_only");
-      const onlyVm = req.name === undefined && req.owner === undefined && req.parallelRuns === undefined;
+      const onlyVm = req.name === undefined && req.owner === undefined && req.parallelRuns === undefined && req.note === undefined;
       const m = onlyVm ? await requireMachineRow(env.DB, params.id) : await requireMachineManager(env.DB, a, params.id);
       const now = Date.now();
       const stmts: D1PreparedStatement[] = [];
@@ -401,6 +457,11 @@ export function registerBotRoutes(): void {
         stmts.push(env.DB.prepare(`UPDATE machines SET parallel_runs = ? WHERE id = ?${guard}`).bind(req.parallelRuns, m.id, ...guardArgs));
         details.parallelRuns = req.parallelRuns;
       }
+      const nextNote = req.note === undefined ? undefined : req.note === null || req.note === "" ? null : req.note;
+      if (nextNote !== undefined && nextNote !== m.note) {
+        stmts.push(env.DB.prepare(`UPDATE machines SET note = ? WHERE id = ?${guard}`).bind(nextNote, m.id, ...guardArgs));
+        details.note = nextNote;
+      }
       if (req.owner === null && m.owner_id) {
         stmts.push(
           env.DB.prepare(`DELETE FROM machine_bots WHERE machine_id = ?${guard}`).bind(m.id, ...guardArgs),
@@ -408,19 +469,26 @@ export function registerBotRoutes(): void {
         );
         details.owner = null;
       } else if (req.owner === "me" && !m.owner_id) {
-        // AI members someone else placed here are unpinned; my work for them keeps running here
-        // through a checked row.
+        // AI members someone else placed here (via machine_id or machine_ids pool) are unpinned;
+        // my work for them keeps running here through a checked row.
         stmts.push(
           env.DB.prepare(
             `INSERT OR IGNORE INTO machine_bots (machine_id, bot_id, repo_path, created_at)
              SELECT ?, r.member_id, NULL, ? FROM bot_runners r JOIN members b ON b.id = r.member_id
-             WHERE r.machine_id = ? AND r.updated_by IS NOT ? AND b.deactivated = 0${guard}`,
-          ).bind(m.id, now, m.id, a.memberId, ...guardArgs),
-          env.DB.prepare(`UPDATE bot_runners SET machine_id = NULL WHERE machine_id = ? AND updated_by IS NOT ?${guard}`).bind(
-            m.id,
-            a.memberId,
-            ...guardArgs,
-          ),
+             WHERE (r.machine_id = ? OR (r.machine_ids IS NOT NULL AND EXISTS (SELECT 1 FROM json_each(r.machine_ids) j WHERE j.value = ?)))
+               AND r.updated_by IS NOT ? AND b.deactivated = 0${guard}`,
+          ).bind(m.id, now, m.id, m.id, a.memberId, ...guardArgs),
+          env.DB.prepare(
+            `UPDATE bot_runners
+             SET machine_id = CASE WHEN machine_id = ? THEN NULL ELSE machine_id END,
+                 machine_ids = CASE
+                   WHEN machine_ids IS NOT NULL AND EXISTS (SELECT 1 FROM json_each(machine_ids) j WHERE j.value = ?)
+                   THEN NULLIF((SELECT json_group_array(j.value) FROM json_each(machine_ids) j WHERE j.value != ?), '[]')
+                   ELSE machine_ids
+                 END
+             WHERE (machine_id = ? OR (machine_ids IS NOT NULL AND EXISTS (SELECT 1 FROM json_each(machine_ids) j WHERE j.value = ?)))
+               AND updated_by IS NOT ?${guard}`,
+          ).bind(m.id, m.id, m.id, m.id, m.id, a.memberId, ...guardArgs),
           env.DB.prepare("UPDATE machines SET owner_id = ? WHERE id = ? AND owner_id IS NULL").bind(a.memberId, m.id),
         );
         details.owner = "me";

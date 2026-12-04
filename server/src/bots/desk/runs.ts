@@ -8,7 +8,7 @@ import { unwrap } from "../../core/errors";
 import { ulid } from "../../core/ids";
 import { effectivePolicy } from "../../settings/approvals";
 import { policyPrompt, runGates } from "../../settings/rules";
-import { CONTEXT_CHARS, type DispatchCtx, LEASE_MS, LIMIT_SLACK_MS, MAX_RUN_MS, type MachineView, type NoMachine, TEXT, asideRuntime, cliName, clockText, buildAsidePrompt, buildPrompt, buildResumePrompt, cut, gatesRuntime, hasFeature, hasRuntime, personalBlock, pickMachine, placesFor, resumesRuntime, whyNoMachine } from "../dispatch";
+import { CONTEXT_CHARS, type DispatchCtx, LEASE_MS, LIMIT_SLACK_MS, MAX_RUN_MS, type MachineTarget, type MachineView, type NoMachine, TEXT, asideRuntime, cliName, clockText, buildAsidePrompt, buildPrompt, buildResumePrompt, cut, gatesRuntime, hasFeature, hasRuntime, hasTargetConstraint, matchTarget, personalBlock, pickMachine, placesFor, resumesRuntime, whyNoMachine } from "../dispatch";
 import { type ContextRow, type Selection, requestAuthors, requestText, selectLines, withSummary } from "../../context/render";
 import { teamZone } from "../../memory/consolidate";
 import { type Brief, briefText, isNewTask } from "../../agent/frontdesk";
@@ -89,6 +89,8 @@ export interface RunRequest {
   followUps: { authorId: string; body: string }[];
   /** The front desk's work order (交代单), when it dispatched the request. */
   brief?: Brief;
+  /** Front desk machine routing target, when it chose one. */
+  target?: MachineTarget;
   /** Gated kinds a person approved for the whole piece of work (这件事里都同意). */
   approvedGates?: string[];
 }
@@ -122,7 +124,7 @@ export abstract class DeskRuns extends DeskCore {
     followUps: { authorId: string; body: string }[] = [],
     retryOf?: string,
     brief?: Brief,
-    opts: { newTask?: boolean } = {},
+    opts: { newTask?: boolean; target?: MachineTarget } = {},
   ): Promise<void> {
     const botId = this.botId as string;
     const runner = await loadRunner(this.env.DB, botId);
@@ -180,7 +182,13 @@ export abstract class DeskRuns extends DeskCore {
     this.sql.exec(
       "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
       `request:${runId}`,
-      JSON.stringify({ m, followUps, ...(brief ? { brief } : {}), ...(approvedGates.length > 0 ? { approvedGates } : {}) } satisfies RunRequest),
+      JSON.stringify({
+        m,
+        followUps,
+        ...(brief ? { brief } : {}),
+        ...(opts.target ? { target: opts.target } : {}),
+        ...(approvedGates.length > 0 ? { approvedGates } : {}),
+      } satisfies RunRequest),
     );
     const r = this.run(runId) as RunRow;
     await this.serial(runId, async () => {
@@ -222,10 +230,12 @@ export abstract class DeskRuns extends DeskCore {
         }
 
         // A queued run gets its machine later: use a feature when any machine has it.
-        const feature = (f: string) => (machine ? hasFeature(machine, f) : machines.some((x) => hasFeature(x, f)));
+        const { pool: targetPool, must } = this.targetPool(r, runner, machines, ctx);
+        const waitPool = must ? targetPool : machines;
+        const feature = (f: string) => (machine ? hasFeature(machine, f) : waitPool.some((x) => hasFeature(x, f)));
         // The prompt tells the CLI the machine asks for approvals only when it surely will: the
         // run's machine stops gated commands, or (queued) every machine with the runtime does.
-        const able = machines.filter((x) => hasRuntime(x, runner.runtime));
+        const able = waitPool.filter((x) => hasRuntime(x, runner.runtime));
         const gated = machine ? gatesRuntime(machine, runner.runtime) : able.length > 0 && able.every((x) => gatesRuntime(x, runner.runtime));
         let prompt: string;
         if (claim.contextOf) {
@@ -262,7 +272,7 @@ export abstract class DeskRuns extends DeskCore {
           if (none?.why === "limit") this.keepLimit(r, none.until);
           this.keepWaitFor(r, none?.why === "offline" ? "offline" : null);
           const places = placesFor(machines, runner, ctx);
-          this.keepPlaces(r, places.machines, places.checked && none?.why === "offline");
+          this.keepPlaces(r, must ? targetPool : places.machines, places.checked && none?.why === "offline");
           await this.setStatus(r, "created");
           // Waiting for a machine to come online: the topic says which one (design-roles 3.3:
           // the person's checked machines, and how not to wait).
@@ -460,10 +470,11 @@ export abstract class DeskRuns extends DeskCore {
   }
 
   /** Why no machine takes the run now (机 2.10); an aside run needs a daemon that runs it read-only. */
-  protected whyNone(r: RunRow, runner: BotRunner, machines: MachineView[], ctx?: DispatchCtx): NoMachine {
-    const placed = placesFor(machines, runner, ctx).machines;
-    const usable = r.kind === RUN_KIND_ASIDE ? placed.filter((x) => asideRuntime(x, runner.runtime)) : placed;
-    return whyNoMachine(usable, runner, Date.now(), ctx);
+  protected whyNone(r: RunRow, runner: BotRunner, machines: MachineView[], ctx?: DispatchCtx, excluded: string[] = []): NoMachine {
+    const { usable, pool, must } = this.targetPool(r, runner, machines, ctx);
+    let diag = must ? pool : usable;
+    if (excluded.length > 0) diag = diag.filter((x) => !excluded.includes(x.id));
+    return whyNoMachine(diag, runner, Date.now(), ctx);
   }
 
   /** Why a rejected run did not start: the machines left decide, else the daemon's reason. */
@@ -561,9 +572,10 @@ export abstract class DeskRuns extends DeskCore {
           // It waits for the person's own machines while those are offline (not only when it
           // first queued for that: a checked laptop that was busy may go offline meanwhile).
           const places = placesFor(machines, runner, ctx);
+          const { pool: targetPool, must } = this.targetPool(r, runner, machines, ctx);
           const waitsPersonal = places.checked && none?.why === "offline";
           const before = this.meta(`waitPersonal:${id}`) !== null;
-          this.keepPlaces(r, places.machines, waitsPersonal);
+          this.keepPlaces(r, must ? targetPool : places.machines, waitsPersonal);
           if (waitsPersonal && !before && none?.why === "offline") {
             await this.note(r, TEXT.waitPersonal(none.names)).catch((err) => this.log.warn("wait note failed", { runId: id, err }));
             await this.setStatus(r, "created");
@@ -638,24 +650,49 @@ export abstract class DeskRuns extends DeskCore {
     }
   }
 
+  /**
+   * Computes `usable` (hard permission gate via `placesFor`) and resolves any FrontDesk `target`
+   * against it. If `target` matches nothing in `usable`, ignores `target` safely.
+   */
+  protected targetPool(
+    r: RunRow,
+    runner: BotRunner,
+    machines: MachineView[],
+    ctx?: DispatchCtx,
+    warn = false,
+  ): { usable: MachineView[]; pool: MachineView[]; must: boolean } {
+    const placed = placesFor(machines, runner, ctx).machines;
+    const usable = r.kind === RUN_KIND_ASIDE ? placed.filter((x) => asideRuntime(x, runner.runtime)) : placed;
+    const target = this.requestOf(r)?.target;
+    if (hasTargetConstraint(target)) {
+      const matched = usable.filter((m) => matchTarget(m, target));
+      if (matched.length > 0) return { usable, pool: matched, must: target.mode === "must" };
+      if (warn) this.log.warn("front desk target matched no usable machine; ignoring", { runId: r.id, target });
+    }
+    return { usable, pool: usable, must: false };
+  }
+
   /** The best machine for the run; an aside run needs a daemon that runs it read-only. The
    * machine of the topic's last session comes first, so the run can continue that session. */
   protected pick(r: RunRow, runner: BotRunner, machines: MachineView[], excluded: string[] = [], ctx?: DispatchCtx): MachineView | null {
-    // design-roles 3.3: only machines that may take it for its person; the person's checked ones
-    // first and alone, and the machine the work was handed over from before the rest.
-    const placed = placesFor(machines, runner, ctx).machines;
-    const usable = r.kind === RUN_KIND_ASIDE ? placed.filter((x) => asideRuntime(x, runner.runtime)) : placed;
     const now = Date.now();
-    if (ctx?.fromMachine) {
-      const from = pickMachine(usable.filter((x) => x.id === ctx.fromMachine), runner, now, excluded, ctx);
-      if (from) return from;
-    }
-    const prev = this.lastSession(r, runner);
-    if (prev) {
-      const same = pickMachine(usable.filter((x) => x.id === prev.machine_id), runner, now, excluded, ctx);
-      if (same) return same;
-    }
-    return pickMachine(usable, runner, now, excluded, ctx);
+    const pickFrom = (pool: MachineView[]): MachineView | null => {
+      if (pool.length === 0) return null;
+      if (ctx?.fromMachine) {
+        const from = pickMachine(pool.filter((x) => x.id === ctx.fromMachine), runner, now, excluded, ctx);
+        if (from) return from;
+      }
+      const prev = this.lastSession(r, runner);
+      if (prev) {
+        const same = pickMachine(pool.filter((x) => x.id === prev.machine_id), runner, now, excluded, ctx);
+        if (same) return same;
+      }
+      return pickMachine(pool, runner, now, excluded, ctx);
+    };
+    const { usable, pool, must } = this.targetPool(r, runner, machines, ctx, true);
+    if (must) return pickFrom(pool);
+    if (pool !== usable) return pickFrom(pool) ?? pickFrom(usable);
+    return pickFrom(usable);
   }
 
   /**
@@ -979,7 +1016,7 @@ export abstract class DeskRuns extends DeskCore {
       const prompt = this.meta(`prompt:${runId}`);
       if (!runner || !machine || prompt === null) {
         // 机 2.10: the true reason, from the machines left or else from the daemon's answer.
-        const none = runner ? this.whyNone(r, runner, machines.filter((x) => !excluded.includes(x.id)), ctx) : null;
+        const none = runner ? this.whyNone(r, runner, machines, ctx, excluded) : null;
         if (runner && r.kind !== RUN_KIND_ASIDE && none?.why === "signed_out") {
           const note = await this.signedOutNote(r, runner.runtime, none.machines);
           return this.end(r, "failed", note.text, "blocked", cut(note.text, 280), false, note.mentions);

@@ -1,0 +1,43 @@
+{
+  "kind": "MachineUpFrame",
+  "valid": true,
+  "description": "daemon golden frame",
+  "value": {
+    "t": "hello",
+    "protocol": 1,
+    "machine": {
+      "id": "01JA0000000000000000000M02",
+      "name": "linux-runner",
+      "labels": [
+        "linux"
+      ],
+      "daemonVersion": "1.4.0",
+      "os": "linux",
+      "arch": "x86_64",
+      "maxParallelRuns": 4,
+      "runsIn": "vm",
+      "capabilities": [
+        "sudo",
+        "docker"
+      ]
+    },
+    "clis": [
+      {
+        "runtime": "claude",
+        "kind": "claude",
+        "command": "claude",
+        "available": true
+      }
+    ],
+    "health": {
+      "diskFreeBytes": 240000000000,
+      "diskTotalBytes": 500000000000,
+      "load1": 0.5,
+      "load5": 0.4,
+      "load15": 0.3,
+      "cpuCount": 16,
+      "activeRuns": 0
+    },
+    "runs": []
+  }
+}

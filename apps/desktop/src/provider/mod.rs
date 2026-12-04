@@ -2710,7 +2710,7 @@ impl ChatProvider for CoreProvider {
         machine_id: &str,
         vm: Option<crate::data::VmSize>,
     ) -> AdminReply<MachineInfo> {
-        self.update_machine_inner(machine_id, None, None, Some(vm), None)
+        self.update_machine_inner(machine_id, None, None, Some(vm), None, None)
     }
 
     fn create_machine_as(
@@ -2723,7 +2723,11 @@ impl ChatProvider for CoreProvider {
     }
 
     fn rename_machine(&self, machine_id: &str, name: String) -> AdminReply<MachineInfo> {
-        self.update_machine_inner(machine_id, Some(name), None, None, None)
+        self.update_machine_inner(machine_id, Some(name), None, None, None, None)
+    }
+
+    fn set_machine_note(&self, machine_id: &str, note: Option<String>) -> AdminReply<MachineInfo> {
+        self.update_machine_inner(machine_id, None, None, None, None, Some(note))
     }
 
     fn set_machine_parallel_runs(
@@ -2731,12 +2735,12 @@ impl ChatProvider for CoreProvider {
         machine_id: &str,
         parallel_runs: Option<u32>,
     ) -> AdminReply<MachineInfo> {
-        self.update_machine_inner(machine_id, None, None, None, Some(parallel_runs))
+        self.update_machine_inner(machine_id, None, None, None, Some(parallel_runs), None)
     }
 
     fn set_machine_owner(&self, machine_id: &str, mine: bool) -> AdminReply<MachineInfo> {
         let owner = mine.then(|| chat_core::proto::MACHINE_OWNER_ME.to_string());
-        self.update_machine_inner(machine_id, None, Some(owner), None, None)
+        self.update_machine_inner(machine_id, None, Some(owner), None, None, None)
     }
 
     fn remove_machine(&self, machine_id: &str) -> AdminReply<()> {

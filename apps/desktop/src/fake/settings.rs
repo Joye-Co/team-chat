@@ -32,7 +32,7 @@ impl FakeSettings {
     }
 }
 
-/// Jojo works on the office Mac mini.
+/// Jojo works on the office Mac mini or the team Linux VPS; other bots stay unpinned.
 fn sample_runners() -> HashMap<String, RunnerSetup> {
     HashMap::from([(
         "m-deploy".to_string(),
@@ -42,6 +42,7 @@ fn sample_runners() -> HashMap<String, RunnerSetup> {
             repo: Some("https://github.com/example/app".into()),
             base_branch: Some("main".into()),
             machine_id: None,
+            machine_ids: vec!["mc-mini".into(), "mc-vps".into()],
             model: Some("opus".into()),
             effort: Some("high".into()),
         },
@@ -108,6 +109,10 @@ fn sample_machines() -> Vec<MachineInfo> {
             max_parallel_runs: Some(2),
             runtimes: vec!["claude".into(), "codex".into()],
             clis: sample_clis(),
+            os: Some("macos".into()),
+            is_vm: false,
+            capabilities: Vec::new(),
+            note: Some("跑 iOS 编译、Xcode 预览和日常前端构建".into()),
             ..Default::default()
         },
         MachineInfo {
@@ -128,6 +133,10 @@ fn sample_machines() -> Vec<MachineInfo> {
                 state: "signed_in".into(),
                 login: Some("example-bot".into()),
             }),
+            os: Some("linux".into()),
+            is_vm: false,
+            capabilities: vec!["sudo".into(), "docker".into()],
+            note: Some("Linux 服务部署、容器打包与后端联调".into()),
             ..Default::default()
         },
         MachineInfo {
@@ -147,6 +156,10 @@ fn sample_machines() -> Vec<MachineInfo> {
                 state: "signed_out".into(),
                 login: None,
             }),
+            os: Some("macos".into()),
+            is_vm: false,
+            capabilities: Vec::new(),
+            note: None,
             ..Default::default()
         },
     ]
@@ -171,6 +184,10 @@ fn my_computer() -> MachineInfo {
             bot_id: "m-deploy".into(),
             repo_path: Some("~/code/app".into()),
         }],
+        os: Some("macos".into()),
+        is_vm: false,
+        capabilities: Vec::new(),
+        note: Some("日常本地开发和调试".into()),
         ..Default::default()
     }
 }
@@ -698,6 +715,24 @@ impl FakeProvider {
                 return Err(AdminError::Invalid);
             }
             m.name = name;
+            Ok(())
+        })
+    }
+
+    pub(super) fn set_machine_note_fake(
+        &self,
+        id: &str,
+        note: Option<String>,
+    ) -> AdminReply<MachineInfo> {
+        let note = note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+        if note
+            .as_ref()
+            .is_some_and(|n| n.chars().count() > chat_core::proto::bots::MAX_MACHINE_NOTE_CHARS)
+        {
+            return reply_now(Err(AdminError::Invalid));
+        }
+        self.change_machine(id, |m, _| {
+            m.note = note;
             Ok(())
         })
     }

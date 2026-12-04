@@ -874,13 +874,15 @@ RunEventsResponse = { run: BotRun, entries: RunLogEntry[], hasMore: boolean, las
 
 SetBotRunnerRequest = { runtime, labels?: string[], repo?: { url } | { path }, baseBranch?,
                         model?, effort?: string | null /* 思考强度; absent keeps, null clears */, envAllowlist?: string[], enabled? /* absent = true */,
-                        machineId?: Id | null /* 1.2.2: absent keeps, null clears */ }
+                        machineId?: Id | null /* 1.2.2: absent keeps, null clears */,
+                        machineIds?: Id[] | null /* <= 32: machine pool; absent keeps, null or [] clears */ }
 BotRunner = { botId, runtime, labels, repo?, baseBranch?, model?, effort?, envAllowlist, enabled, updatedAt,
-              machineId? /* 1.2.2 */ }
+              machineId? /* 1.2.2 */, machineIds? /* <= 32: machine pool */ }
 Machine = { id, name, labels, createdBy, createdAt, revoked?, connected, healthy,
             lastHeartbeatAt?, daemonVersion?, os?, arch?, maxParallelRuns?, health?: Health,
-            clis?: CliInfo[], runningRuns: string[] }
-CreateMachineRequest = { name, labels? }      CreateMachineResponse = { machine, token }
+            clis?: CliInfo[], runningRuns: string[],
+            note? /* <= 300 chars */, capabilities?: string[] /* <= 16, [a-z0-9][a-z0-9._-]{0,31} */ }
+CreateMachineRequest = { name, labels?, personal?, note? /* <= 300 chars */ }      CreateMachineResponse = { machine, token }
 ```
 
 | Method and path | Who | Body | Response |
@@ -948,8 +950,10 @@ Rules:
   people's talk stays in the topic and reaches the next turn as context. A plain 停 / 别做了
   from the requester stops the run when no front desk is configured. A message that reaches the
   run after its last turn ended starts a new run. When no run is active, a mention starts a run,
-  and so does a message without an @ from the last run's requester within 30 minutes after it
-  ended (with a front desk, the front desk decides; small talk gets no answer).
+  and so does a message without an @ from the last run's requester after it ended (or from a
+  person the front desk answered there), unless that run was stopped: with a front desk at any
+  time later, and the front desk decides (small talk and talk meant for others get no answer);
+  without one only within 30 minutes. In the 群聊 only a mention reaches the bot.
 - In a chat area (the 群聊, a DM's 群聊) a bot works on several requests at once (usable 接 1.5):
   a mention from someone who has no active run of the bot there starts its own run next to the
   running ones, with its own result and its own session. A message that quotes a run's request,
@@ -2753,10 +2757,13 @@ UpdateMemberRequest += { teamOwner?: boolean } // 所有者 only; true also sets
 Machine += {
   ownerId?: string                             // a personal machine (个人的电脑) of this person; absent = a team machine
   personalBots?: { botId, repoPath?: string /* 1..1024 */ }[]   // the owner's checked AI members; to the owner only, <= 200
+  note?: string                                // owner note about the machine (<= 300 chars)
+  capabilities?: string[]                      // host capabilities reported by the daemon (<= 16, [a-z0-9][a-z0-9._-]{0,31})
 }
-CreateMachineRequest += { personal?: boolean } // true = my own machine
+CreateMachineRequest += { personal?: boolean, note?: string /* <= 300 chars */ } // personal: true = my own machine
 UpdateMachineRequest = { name?: Name, owner?: "me" | null,    // at least one field
-                         parallelRuns?: number /* 1..100 */ | null }  // null = the daemon's own config
+                         parallelRuns?: number /* 1..100 */ | null,  // null = the daemon's own config
+                         note?: string | null /* <= 300 chars; null clears */ }
 Machine += { parallelRuns?: number /* 1..100 */ }  // set in the app; absent = maxParallelRuns
 SetMachineBotRequest = { repoPath?: string | null }            // absent keeps, null clears
 ```
@@ -3276,3 +3283,25 @@ Rules:
 - `run.assign.vm` carries the machine's `vm` (machine-protocol.md, "Usable features"); the
   daemon caps it at its own limits. A change applies from the next run.
 - Old clients ignore `ownerId` and `vm` and show such an AI member as the team's.
+## Machine capabilities, notes and runner pools
+
+Modules: `machine.ts`, `bots.ts` / `machine.rs`, `bots.rs`.
+
+```ts
+Machine += {
+  note?: string            // owner note about the machine (<= 300 chars)
+  capabilities?: string[]  // host capabilities from hello.machine.capabilities (<= 16, ^[a-z0-9][a-z0-9._-]{0,31}$)
+}
+CreateMachineRequest += { note?: string }           // <= 300 chars
+UpdateMachineRequest += { note?: string | null }    // <= 300 chars; null clears it
+BotRunner += { machineIds?: Id[] }                  // <= 32 machine ids
+SetBotRunnerRequest += { machineIds?: Id[] | null } // <= 32; absent keeps, null or [] clears pool
+```
+
+- `Machine.capabilities` carries host capabilities reported by the daemon (such as `sudo` or
+  `docker`, up to 16 entries matching `^[a-z0-9][a-z0-9._-]{0,31}$`).
+- `Machine.note` carries an optional owner note (at most 300 characters), set in
+  `CreateMachineRequest` or updated/cleared (`null`) in `UpdateMachineRequest`.
+- `BotRunner.machineIds` configures an explicit pool of up to 32 machines that may run the bot;
+  in `SetBotRunnerRequest`, omitting `machineIds` keeps the stored pool while `null` or `[]`
+  clears it.

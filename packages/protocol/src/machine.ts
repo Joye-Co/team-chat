@@ -22,6 +22,10 @@ export const Labels = z.array(Label).max(MAX_LABELS);
 /** A feature a daemon reports in `hello.machine.features`; see docs/machine-protocol.md. */
 export const MachineFeature = z.string().min(1).max(64);
 export const MAX_MACHINE_FEATURES = 32;
+/** A host capability reported by the daemon in `hello.machine.capabilities`, e.g. "sudo", "docker". */
+export const MachineCapability = z.string().regex(/^[a-z0-9][a-z0-9._-]{0,31}$/);
+export const MAX_MACHINE_CAPABILITIES = 16;
+export const MachineCapabilities = z.array(MachineCapability).max(MAX_MACHINE_CAPABILITIES);
 /** Features of the 1.1 daemon. The server sends a 1.1 frame or field only to a daemon that has its feature. */
 export const MACHINE_FEATURES = ["pause", "answer", "aside", "acceptance", "interact", "output", "resume", "context", "effort", "gates", "accounts"] as const;
 /** Usable features (docs/machine-protocol.md): `run.assign.github` and the GitHub ops. */
@@ -58,6 +62,8 @@ export const MachineInfo = z.object({
   publicKey: z.string().regex(/^[A-Za-z0-9+/]{43}=$/).optional(),
   /** Usable (feature "github" requires it): where runs execute, "host" | "vm" (`MACHINE_RUNS_IN`). */
   runsIn: z.string().min(1).max(16).optional(),
+  /** Host capabilities reported by the daemon, e.g. "sudo", "docker". */
+  capabilities: MachineCapabilities.optional(),
 });
 export type MachineInfo = z.infer<typeof MachineInfo>;
 

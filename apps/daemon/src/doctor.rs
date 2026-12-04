@@ -123,6 +123,19 @@ pub async fn report(cfg: &Config, config_path: &Path, server: Option<Server>) ->
     );
     let _ = writeln!(s, "work root:    {}", cfg.work_root.display());
     let _ = writeln!(s, "max parallel: {}", cfg.max_parallel_runs);
+    #[cfg(unix)]
+    if cfg.vm.is_none() {
+        let caps = crate::sys::probe_host_capabilities().await;
+        let _ = writeln!(
+            s,
+            "capabilities: {}",
+            if caps.is_empty() {
+                "none".to_string()
+            } else {
+                caps.join(", ")
+            }
+        );
+    }
     let git = crate::health::which("git");
     let _ = writeln!(
         s,
@@ -248,6 +261,10 @@ stopped on this machine: update Claude Code to {a}.{b}.{patch} or later"
     for line in cfg.vm.as_ref().map(old_homes).unwrap_or_default() {
         let _ = writeln!(s, "{line}");
     }
+    #[cfg(unix)]
+    if let Some(warning) = root_uid_warning(cfg.vm.is_some(), crate::sys::euid()) {
+        let _ = writeln!(s, "{warning}");
+    }
     for p in &problems {
         let _ = writeln!(s, "problem: {p}");
     }
@@ -299,6 +316,21 @@ again as root"
         );
     }
     out
+}
+
+/// Warns when direct-host mode (`[vm]` absent) runs as effective UID 0 (root).
+#[cfg(any(unix, test))]
+pub(crate) fn root_uid_warning(vm_configured: bool, euid: u32) -> Option<String> {
+    if vm_configured || euid != 0 {
+        return None;
+    }
+    Some(
+        "warning: running as root (UID 0) in direct-host mode is not recommended: Claude Code \
+`--permission-mode bypassPermissions` refuses root UID 0 and the Linux daemon service uses \
+`systemd --user`; run as a non-root user with passwordless `sudo` instead (see \
+`scripts/runner/host-setup-direct.sh`)"
+            .to_string(),
+    )
 }
 
 /// What `doctor` says about a side chat of Codex on Windows.
@@ -386,5 +418,33 @@ mod tests {
         let said = old_homes(&vm(&at));
         assert_eq!(said.len(), 1);
         assert!(said[0].starts_with("warning: old home images are still on disk"));
+    }
+
+    #[test]
+    fn doctor_warns_when_direct_host_runs_as_root_uid_0() {
+        let warning = root_uid_warning(false, 0).expect("warning for euid 0 without vm");
+        assert!(warning.starts_with("warning: "));
+        assert!(warning.contains("bypassPermissions"), "{warning}");
+        assert!(warning.contains("systemd --user"), "{warning}");
+        assert!(warning.contains("non-root user"), "{warning}");
+        assert!(warning.contains("sudo"), "{warning}");
+        assert!(
+            warning.contains("scripts/runner/host-setup-direct.sh"),
+            "{warning}"
+        );
+
+        assert_eq!(root_uid_warning(false, 1000), None);
+        assert_eq!(root_uid_warning(true, 0), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn doctor_reports_host_capabilities_when_vm_is_absent() {
+        let cfg = Config::parse(
+            "server_url = \"http://127.0.0.1:1\"\ntoken_file = \"/nonexistent/token\"\n[runtimes.gone]\nkind = \"acp\"\ncommand = \"/nonexistent/agent\"\n",
+        )
+        .unwrap();
+        let (report, _) = report(&cfg, Path::new("/etc/x/daemon.toml"), None).await;
+        assert!(report.contains("capabilities: "), "{report}");
     }
 }

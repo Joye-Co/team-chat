@@ -1773,6 +1773,24 @@ pub fn open_computers_rename(
     )
 }
 
+/// 电脑 › my computer › 用途说明….
+pub fn open_computers_note(
+    services: Services,
+    _content: gpui::Size<gpui::Pixels>,
+    cx: &mut App,
+) -> Result<AnyWindowHandle, String> {
+    open_with_dialog(
+        services,
+        Page::Machines,
+        |s, w, cx| {
+            if let Some(m) = my_computer(&s) {
+                super::machine_actions::open_note(s, &m, noop_after(), w, cx);
+            }
+        },
+        cx,
+    )
+}
+
 /// 电脑 › 添加电脑 as an admin in a team: the system and 谁用这台电脑.
 pub fn open_computers_add_admin(
     services: Services,
@@ -2020,6 +2038,12 @@ pub const COMPUTER_SCENES: &[Scene] = &[
         "Settings: 电脑 › my computer › 改名…",
         Member,
         open_computers_rename
+    ),
+    computers_scene!(
+        "computers-note",
+        "Settings: 电脑 › my computer › 用途说明…",
+        Member,
+        open_computers_note
     ),
     computers_scene!(
         "computers-stop-this",
