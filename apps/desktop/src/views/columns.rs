@@ -131,10 +131,9 @@ pub(crate) fn layout_file() -> PathBuf {
 impl Columns {
     /// The saved widths of the app (clamped to the bounds), saving changes.
     pub fn load() -> Self {
-        let saved: Saved = std::fs::read(layout_file())
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let saved: Saved =
+            serde_json::from_value(serde_json::Value::Object(crate::views::shell::layout::map()))
+                .unwrap_or_default();
         let width = |v: Option<f32>, c: Column| {
             let (min, max) = c.bounds();
             v.filter(|v| v.is_finite())

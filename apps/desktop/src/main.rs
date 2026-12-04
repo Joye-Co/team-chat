@@ -304,6 +304,12 @@ fn main() {
             fake::FakeProvider::new()
         };
         let services = Services::new(provider, cx);
+        cx.on_app_quit(|_| {
+            views::settings::prefs::flush();
+            views::shell::layout::flush();
+            async {}
+        })
+        .detach();
         app::install_menus_and_actions(services.clone(), cx);
         // The smoke test leaves the menu bar alone; the nav test checks the item.
         views::nav::install(
@@ -359,6 +365,8 @@ fn main() {
             cx.activate(true);
         }
     });
+    views::settings::prefs::flush();
+    views::shell::layout::flush();
     std::process::exit(EXIT_CODE.load(Ordering::SeqCst));
 }
 

@@ -59,10 +59,10 @@ pub struct GeneralPage {
     me: Me,
     /// How many versions 更新记录 lists (fixed for this build).
     versions: usize,
-    /// AI 服务, shown to owners only.
-    ai: Entity<super::ai_service::AiServicePanel>,
-    /// 模型, under AI 服务: it lives in 团队管理 too, the self-tests show it here.
-    models: Entity<super::worker_models::WorkerModelsPanel>,
+    /// AI 服务, lazily constructed when `ai_here` is enabled (self-tests).
+    ai: Option<Entity<super::ai_service::AiServicePanel>>,
+    /// 模型, under AI 服务: lazily constructed when `ai_here` is enabled (self-tests).
+    models: Option<Entity<super::worker_models::WorkerModelsPanel>>,
     /// Self-tests only: AI 服务 under 通用 (it lives in 团队管理).
     ai_here: bool,
     /// Self-tests: the pane's scroll, kept so that AI 服务 (`false`) or 模型 (`true`) is
@@ -102,15 +102,12 @@ impl GeneralPage {
         if let Some(u) = &updater {
             subscriptions.push(cx.observe(u, |_, _, cx| cx.notify()));
         }
-        let ai = cx.new(|cx| super::ai_service::AiServicePanel::new(services.clone(), window, cx));
-        let models =
-            cx.new(|cx| super::worker_models::WorkerModelsPanel::new(services.clone(), window, cx));
         Self {
             me: Me::read(&services),
             versions: updater::notes::history_len(),
             services,
-            ai,
-            models,
+            ai: None,
+            models: None,
             ai_here: false,
             section_at_top: None,
             updater,
@@ -120,36 +117,62 @@ impl GeneralPage {
         }
     }
 
+    fn ensure_ai(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ai.is_none() {
+            let s = self.services.clone();
+            self.ai = Some(cx.new(|cx| super::ai_service::AiServicePanel::new(s, window, cx)));
+        }
+        if self.models.is_none() {
+            let s = self.services.clone();
+            self.models =
+                Some(cx.new(|cx| super::worker_models::WorkerModelsPanel::new(s, window, cx)));
+        }
+    }
+
     pub fn status(&self) -> &Status {
         &self.status
     }
 
-    pub fn ai_service(&self) -> &Entity<super::ai_service::AiServicePanel> {
-        &self.ai
+    pub fn ai_service(&self) -> Option<&Entity<super::ai_service::AiServicePanel>> {
+        self.ai.as_ref()
     }
 
-    pub fn worker_models(&self) -> &Entity<super::worker_models::WorkerModelsPanel> {
-        &self.models
+    #[cfg(test)]
+    pub(crate) fn has_ai_panels(&self) -> bool {
+        self.ai.is_some() || self.models.is_some()
     }
 
     /// Self-tests: draw 通用 › AI 服务 as before it moved to 团队管理.
-    pub fn show_ai_here(&mut self, cx: &mut Context<Self>) {
+    pub fn show_ai_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ai_here = true;
+        self.ensure_ai(window, cx);
         cx.notify();
     }
 
     /// Self-tests: [`Self::show_ai_here`] with the 模型 section's header kept at the top
     /// of the pane, wherever the sections above it put it.
-    pub fn show_models_at_top(&mut self, scroll: gpui::ScrollHandle, cx: &mut Context<Self>) {
+    pub fn show_models_at_top(
+        &mut self,
+        scroll: gpui::ScrollHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.ai_here = true;
+        self.ensure_ai(window, cx);
         self.section_at_top = Some((scroll, true));
         cx.notify();
     }
 
     /// Self-tests: [`Self::show_ai_here`] with the AI 服务 section's header kept at the top
     /// of the pane, so its answer and buttons are in view.
-    pub fn show_ai_at_top(&mut self, scroll: gpui::ScrollHandle, cx: &mut Context<Self>) {
+    pub fn show_ai_at_top(
+        &mut self,
+        scroll: gpui::ScrollHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.ai_here = true;
+        self.ensure_ai(window, cx);
         self.section_at_top = Some((scroll, false));
         cx.notify();
     }
@@ -760,6 +783,9 @@ impl Render for GeneralPage {
         );
         let _ = k;
         let owner = self.me.owner;
+        if owner && self.ai_here {
+            self.ensure_ai(window, cx);
+        }
         widgets::pane()
             .when(owner, |p| p.child(admin_card(cx)))
             .child(startup)
@@ -772,20 +798,12 @@ impl Render for GeneralPage {
                         .filter(|(_, m)| *m == models)
                         .map(|(scroll, _)| section_top_marker(scroll))
                 };
-                p.child(
-                    div()
-                        .relative()
-                        .w_full()
-                        .children(mark(false))
-                        .child(self.ai.clone()),
-                )
-                .child(
-                    div()
-                        .relative()
-                        .w_full()
-                        .children(mark(true))
-                        .child(self.models.clone()),
-                )
+                p.when_some(self.ai.clone(), |p, ai| {
+                    p.child(div().relative().w_full().children(mark(false)).child(ai))
+                })
+                .when_some(self.models.clone(), |p, models| {
+                    p.child(div().relative().w_full().children(mark(true)).child(models))
+                })
             })
             .child(version)
             .child(developer_section)

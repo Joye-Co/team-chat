@@ -72,11 +72,10 @@ pub fn install(cx: &mut App) {
             // goes there, as it goes to the find bar in a 话题.
             if page == crate::app::Page::Artifacts
                 && let Some(root) = crate::app::root_view(window, cx)
+                && let Some(artifacts) = root.read(cx).pages().artifact().cloned()
+                && artifacts.update(cx, |list, cx| list.focus_search(window, cx))
             {
-                let artifacts = root.read(cx).pages().artifact.clone();
-                if artifacts.update(cx, |list, cx| list.focus_search(window, cx)) {
-                    return;
-                }
+                return;
             }
             match timeline_of(window, cx) {
                 Some(timeline) if page == crate::app::Page::Topic => {
@@ -639,8 +638,11 @@ impl TimelineView {
         let ctx = extras::ExtrasContext {
             provider: &self.services.provider,
             members: &self.members,
+            members_by_id: Some(&self.members_by_id),
+            mention_targets: Some(&self.mention_targets),
             window_messages: &self.messages,
             me: self.me.as_deref(),
+            block_refs: None,
         };
         let mut out = Vec::new();
         for (row, message) in self.messages.iter().enumerate() {

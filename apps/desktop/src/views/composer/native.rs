@@ -387,7 +387,7 @@ impl ComposerView {
         }
         // Usable: 按顺序做 (design-relay §3.6): a hint muted, a refusal as an
         // error line.
-        let relay_line = self.relay_line_now();
+        let relay_line = self.cached_relay_line();
         // The draft starts an order: Send does that, it is not a note to the
         // member at work.
         let starts_order = relay_line.as_ref().is_some_and(|l| l.order);

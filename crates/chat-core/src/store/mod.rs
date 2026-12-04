@@ -16,9 +16,10 @@ use crate::proto::{Event, Member, Message};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-pub use ext::{ArtifactRow, CardActionRow, TodoReason, TodoRow};
+pub use ext::{ArtifactRow, CardActionRow, TailStatusRow, TodoReason, TodoRow};
 pub use migrations::Migration;
 pub use rows::*;
 pub use v11::{CardAnswerRow, DecisionRow, DeskNoteRow, Refetch};
@@ -42,6 +43,7 @@ pub struct Store {
 struct Inner {
     writer: Mutex<Connection>,
     reader: Mutex<Connection>,
+    revision: AtomicU64,
 }
 
 /// One entry of a group log as received.
@@ -156,8 +158,14 @@ impl Store {
             inner: Arc::new(Inner {
                 writer: Mutex::new(writer),
                 reader: Mutex::new(reader),
+                revision: AtomicU64::new(1),
             }),
         })
+    }
+
+    /// Monotonic counter bumped after every committed write transaction.
+    pub fn revision(&self) -> u64 {
+        self.inner.revision.load(Ordering::Acquire)
     }
 
     /// Runs a read-only closure on the reader connection (for feature modules).
@@ -177,6 +185,7 @@ impl Store {
         let tx = conn.transaction()?;
         let v = f(&tx)?;
         tx.commit()?;
+        self.inner.revision.fetch_add(1, Ordering::Release);
         Ok(v)
     }
 
@@ -255,8 +264,9 @@ impl Store {
     /// Read cursors not yet sent to the server.
     pub fn unsynced_reads(&self) -> StoreResult<Vec<PendingRead>> {
         self.with_reader(|c| {
-            let mut st =
-                c.prepare("SELECT group_id, topic_id, seq FROM read_cursors WHERE synced = 0")?;
+            let mut st = c.prepare_cached(
+                "SELECT group_id, topic_id, seq FROM read_cursors WHERE synced = 0",
+            )?;
             st.query_map([], |r| {
                 let t: String = r.get(1)?;
                 Ok(PendingRead {
@@ -304,19 +314,17 @@ impl Store {
     /// Every outbox row in the order it was added.
     pub fn outbox_all(&self) -> StoreResult<Vec<OutboxItem>> {
         self.with_reader(|c| {
-            let mut st = c.prepare(&format!("SELECT {OUTBOX_COLS} FROM outbox ORDER BY ord"))?;
+            let mut st =
+                c.prepare_cached(&format!("SELECT {OUTBOX_COLS} FROM outbox ORDER BY ord"))?;
             st.query_map([], rows::outbox_from_row)?.collect()
         })
     }
 
     pub fn outbox_get(&self, id: &str) -> StoreResult<Option<OutboxItem>> {
         self.with_reader(|c| {
-            c.query_row(
-                &format!("SELECT {OUTBOX_COLS} FROM outbox WHERE id = ?1"),
-                [id],
-                rows::outbox_from_row,
-            )
-            .optional()
+            c.prepare_cached(&format!("SELECT {OUTBOX_COLS} FROM outbox WHERE id = ?1"))?
+                .query_row([id], rows::outbox_from_row)
+                .optional()
         })
     }
 
@@ -353,7 +361,7 @@ impl Store {
     /// Unacked and failed sends into an existing topic, oldest first.
     pub fn pending_sends_in_topic(&self, topic_id: &str) -> StoreResult<Vec<OutboxItem>> {
         self.with_reader(|c| {
-            let mut st = c.prepare(&format!(
+            let mut st = c.prepare_cached(&format!(
                 "SELECT {OUTBOX_COLS} FROM outbox WHERE topic_id = ?1 AND kind = 'send' ORDER BY ord"
             ))?;
             st.query_map([topic_id], rows::outbox_from_row)?.collect()
@@ -363,7 +371,7 @@ impl Store {
     /// Unacked and failed sends that start a new topic in a group.
     pub fn pending_new_topics(&self, group_id: &str) -> StoreResult<Vec<OutboxItem>> {
         self.with_reader(|c| {
-            let mut st = c.prepare(&format!(
+            let mut st = c.prepare_cached(&format!(
                 "SELECT {OUTBOX_COLS} FROM outbox WHERE group_id = ?1 AND topic_id IS NULL AND kind = 'send'
                    AND json_extract(payload, '$.after_root') IS NULL ORDER BY ord"
             ))?;
@@ -374,7 +382,7 @@ impl Store {
     /// Follow-ups that wait for the topic started by the send `root`, oldest first.
     pub fn followups_of(&self, root: &str) -> StoreResult<Vec<OutboxItem>> {
         self.with_reader(|c| {
-            let mut st = c.prepare(&format!(
+            let mut st = c.prepare_cached(&format!(
                 "SELECT {OUTBOX_COLS} FROM outbox WHERE kind = 'send'
                    AND json_extract(payload, '$.after_root') = ?1 ORDER BY ord"
             ))?;
@@ -391,11 +399,10 @@ impl Store {
     pub fn my_topic_of_client_msg(&self, client_msg_id: &str) -> StoreResult<Option<String>> {
         let me = self.me_id()?.unwrap_or_default();
         self.with_reader(|c| {
-            c.query_row(
+            c.prepare_cached(
                 "SELECT topic_id FROM messages WHERE client_msg_id = ?1 AND author_id = ?2",
-                params![client_msg_id, me],
-                |r| r.get(0),
-            )
+            )?
+            .query_row(params![client_msg_id, me], |r| r.get(0))
             .optional()
         })
     }
@@ -406,7 +413,8 @@ impl Store {
 
     pub fn me(&self) -> StoreResult<Option<Member>> {
         let s: Option<String> = self.with_reader(|c| {
-            c.query_row("SELECT value FROM meta WHERE key = 'me'", [], |r| r.get(0))
+            c.prepare_cached("SELECT value FROM meta WHERE key = 'me'")?
+                .query_row([], |r| r.get(0))
                 .optional()
         })?;
         Ok(match s {
@@ -421,7 +429,7 @@ impl Store {
 
     pub fn members(&self) -> StoreResult<Vec<Member>> {
         self.with_reader(|c| {
-            let mut st = c.prepare(&format!(
+            let mut st = c.prepare_cached(&format!(
                 "SELECT {} FROM members ORDER BY name",
                 rows::MEMBER_COLS
             ))?;
@@ -431,11 +439,11 @@ impl Store {
 
     pub fn member(&self, id: &str) -> StoreResult<Option<Member>> {
         self.with_reader(|c| {
-            c.query_row(
-                &format!("SELECT {} FROM members WHERE id = ?1", rows::MEMBER_COLS),
-                [id],
-                rows::member_from_row,
-            )
+            c.prepare_cached(&format!(
+                "SELECT {} FROM members WHERE id = ?1",
+                rows::MEMBER_COLS
+            ))?
+            .query_row([id], rows::member_from_row)
             .optional()
         })
     }
@@ -443,7 +451,7 @@ impl Store {
     /// My groups by last activity, newest first, with unread and mention totals.
     pub fn groups(&self) -> StoreResult<Vec<GroupRow>> {
         self.with_reader(|c| {
-            let mut st = c.prepare(&format!(
+            let mut st = c.prepare_cached(&format!(
                 "SELECT {} FROM groups ORDER BY MAX(last_activity_at, created_at) DESC, id",
                 rows::GROUP_COLS
             ))?;
@@ -453,11 +461,11 @@ impl Store {
 
     pub fn group(&self, id: &str) -> StoreResult<Option<GroupRow>> {
         self.with_reader(|c| {
-            c.query_row(
-                &format!("SELECT {} FROM groups WHERE id = ?1", rows::GROUP_COLS),
-                [id],
-                rows::group_from_row,
-            )
+            c.prepare_cached(&format!(
+                "SELECT {} FROM groups WHERE id = ?1",
+                rows::GROUP_COLS
+            ))?
+            .query_row([id], rows::group_from_row)
             .optional()
         })
     }
@@ -523,65 +531,55 @@ impl Store {
 
     pub fn message(&self, id: &str) -> StoreResult<Option<Message>> {
         self.with_reader(|c| {
-            c.query_row(
-                &format!("SELECT {} FROM messages WHERE id = ?1", rows::MESSAGE_COLS),
-                [id],
-                rows::message_from_row,
-            )
+            c.prepare_cached(&format!(
+                "SELECT {} FROM messages WHERE id = ?1",
+                rows::MESSAGE_COLS
+            ))?
+            .query_row([id], rows::message_from_row)
             .optional()
         })
     }
 
     pub fn message_count_cached(&self, topic_id: &str) -> StoreResult<u64> {
         self.with_reader(|c| {
-            c.query_row(
-                "SELECT COUNT(*) FROM messages WHERE topic_id = ?1",
-                [topic_id],
-                |r| r.get(0),
-            )
+            c.prepare_cached("SELECT COUNT(*) FROM messages WHERE topic_id = ?1")?
+                .query_row([topic_id], |r| r.get(0))
         })
     }
 
     /// `lastApplied` per group (the `hello` cursors).
     pub fn cursors(&self) -> StoreResult<BTreeMap<String, u64>> {
         self.with_reader(|c| {
-            let mut st = c.prepare("SELECT group_id, last_applied FROM sync_state")?;
+            let mut st = c.prepare_cached("SELECT group_id, last_applied FROM sync_state")?;
             st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
         })
     }
 
     pub fn last_applied(&self, group_id: &str) -> StoreResult<u64> {
         self.with_reader(|c| {
-            Ok(c.query_row(
-                "SELECT last_applied FROM sync_state WHERE group_id = ?1",
-                [group_id],
-                |r| r.get(0),
+            Ok(
+                c.prepare_cached("SELECT last_applied FROM sync_state WHERE group_id = ?1")?
+                    .query_row([group_id], |r| r.get(0))
+                    .optional()?
+                    .unwrap_or(0),
             )
-            .optional()?
-            .unwrap_or(0))
         })
     }
 
     /// Oldest cached `createdSeq` of a topic, the `beforeSeq` for loading older history.
     pub fn oldest_cached_seq(&self, topic_id: &str) -> StoreResult<Option<u64>> {
         self.with_reader(|c| {
-            c.query_row(
-                "SELECT MIN(created_seq) FROM messages WHERE topic_id = ?1",
-                [topic_id],
-                |r| r.get(0),
-            )
+            c.prepare_cached("SELECT MIN(created_seq) FROM messages WHERE topic_id = ?1")?
+                .query_row([topic_id], |r| r.get(0))
         })
     }
 
     /// Group id of a cached topic.
     pub fn topic_group(&self, topic_id: &str) -> StoreResult<Option<String>> {
         self.with_reader(|c| {
-            c.query_row(
-                "SELECT group_id FROM topics WHERE id = ?1",
-                [topic_id],
-                |r| r.get(0),
-            )
-            .optional()
+            c.prepare_cached("SELECT group_id FROM topics WHERE id = ?1")?
+                .query_row([topic_id], |r| r.get(0))
+                .optional()
         })
     }
 }

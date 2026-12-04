@@ -93,6 +93,7 @@ pub enum UsageTab {
     Machines,
 }
 
+#[derive(Default)]
 pub struct Usage {
     pub data: Option<TeamUsage>,
     pub range: UsageRange,
@@ -103,26 +104,24 @@ pub struct Usage {
     pub budget_for: Option<String>,
     /// The member whose budget the field was filled with (it fills once each time it opens).
     budget_filled: Option<String>,
-    budget: Entity<InputState>,
+    budget: Option<Entity<InputState>>,
     pub budget_error: Option<String>,
     saving: bool,
 }
 
 impl Usage {
-    pub fn new(window: &mut Window, cx: &mut Context<AdminView>) -> Usage {
-        Usage {
-            data: None,
-            range: UsageRange::default(),
-            tab: UsageTab::default(),
-            loading: false,
-            error: None,
-            budget_for: None,
-            budget_filled: None,
-            budget: cx
-                .new(|cx| InputState::new(window, cx).placeholder(m::USAGE_BUDGET_PLACEHOLDER)),
-            budget_error: None,
-            saving: false,
+    pub(super) fn ensure_budget(&mut self, window: &mut Window, cx: &mut Context<AdminView>) {
+        if self.budget.is_none() {
+            self.budget =
+                Some(cx.new(|cx| {
+                    InputState::new(window, cx).placeholder(m::USAGE_BUDGET_PLACEHOLDER)
+                }));
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_input(&self) -> bool {
+        self.budget.is_some()
     }
 }
 
@@ -242,7 +241,7 @@ fn parse_budget(text: &str) -> Option<u64> {
 
 /// A weekly budget as the editor shows it: whole dollars, or with cents when it has them.
 fn budget_text(cents: u64) -> String {
-    if cents % 100 == 0 {
+    if cents.is_multiple_of(100) {
         (cents / 100).to_string()
     } else {
         format!("{:.2}", cents as f64 / 100.)
@@ -309,9 +308,11 @@ impl AdminView {
         let Some(id) = self.usage.budget_for.clone() else {
             return;
         };
-        let text = self
-            .usage
-            .budget
+        self.usage.ensure_budget(window, cx);
+        let Some(budget) = self.usage.budget.clone() else {
+            return;
+        };
+        let text = budget
             .read(cx)
             .value()
             .trim()
@@ -331,9 +332,7 @@ impl AdminView {
         };
         self.usage.saving = true;
         let reply = self.services.provider.set_member_budget(&id, cents);
-        self.usage
-            .budget
-            .update(cx, |s, cx| s.set_value("", window, cx));
+        budget.update(cx, |s, cx| s.set_value("", window, cx));
         cx.spawn(async move |this, cx| {
             let result = answer(reply).await;
             let _ = this.update(cx, |this, cx| {
@@ -401,13 +400,16 @@ impl AdminView {
             .find_map(|u| u.bots.iter().find(|b| b.member_id == id))
             .and_then(|b| b.budget_cents);
         let text = cents.map(budget_text).unwrap_or_default();
-        self.usage.budget.update(cx, |field, cx| {
-            field.set_value(text.clone(), window, cx);
-            field.focus(window, cx);
-            if !text.is_empty() {
-                field.select_all(window, cx);
-            }
-        });
+        self.usage.ensure_budget(window, cx);
+        if let Some(budget) = &self.usage.budget {
+            budget.update(cx, |field, cx| {
+                field.set_value(text.clone(), window, cx);
+                field.focus(window, cx);
+                if !text.is_empty() {
+                    field.select_all(window, cx);
+                }
+            });
+        }
     }
 
     pub(super) fn usage_page(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1274,8 +1276,8 @@ impl AdminView {
                                         .text_color(k.secondary),
                                 ),
                         )
-                        .child(
-                            NativeTextField::new("usage-budget", &self.usage.budget)
+                        .children(self.usage.budget.as_ref().map(|budget| {
+                            NativeTextField::new("usage-budget", budget)
                                 .size(crate::ui::native::FieldSize::Small)
                                 .width(crate::ui::native::metrics::NUMBER_FIELD)
                                 .align(gpui::TextAlign::Right)
@@ -1284,8 +1286,8 @@ impl AdminView {
                                         .n_body()
                                         .text_color(k.secondary)
                                         .child(m::USAGE_BUDGET_UNIT),
-                                ),
-                        )
+                                )
+                        }))
                         .child(
                             push_button(
                                 "usage-budget-cancel",
