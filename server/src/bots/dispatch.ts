@@ -340,6 +340,10 @@ export interface MachineView {
    * (`loadMachineViews`): any state when it runs tasks in VMs, else only `signed_in`.
    */
   github?: GithubState;
+  /** Optional owner note about the machine. */
+  note?: string;
+  /** Host capabilities reported by the daemon (`hello.machine.capabilities`). */
+  capabilities?: string[];
 }
 
 export function mergeLabels(owner: string[], daemon: string[] | undefined): string[] {
@@ -386,7 +390,7 @@ export function limitOf(m: Pick<MachineView, "limited">, runtime: string, now: n
 }
 
 /** What the runner says about where it runs. */
-export type RunnerPlace = Pick<BotRunner, "labels" | "runtime" | "machineId">;
+export type RunnerPlace = Pick<BotRunner, "labels" | "runtime" | "machineId" | "machineIds">;
 
 /**
  * design-roles 3.3: who a run works for and where it came from, for the ownership rules of
@@ -404,16 +408,22 @@ export interface DispatchCtx {
 
 /**
  * Whether a machine may take this AI member's run by placement and ownership (health aside).
- * A team machine: the one the runner is pinned to, else one with its labels. A personal machine
- * of A only when (1) the run works for A and the member is pinned there, checked there by A, or
- * pinned nowhere with matching labels; (2) the run works for A and was handed over from a run on
- * it; (3) a hook's run (nobody) of a member pinned there by A himself (`updated_by`).
+ * A team machine: one in the runner's pool (`machineIds`), else the one it is pinned to, else one
+ * with its labels. A personal machine of A only when (1) the run works for A and the member is
+ * placed there, checked there by A, or placed nowhere with matching labels; (2) the run works for
+ * A and was handed over from a run on it; (3) a hook's run (nobody) of a member placed there by A
+ * himself (`updated_by`).
  */
 export function mayTake(m: Pick<MachineView, "id" | "labels" | "ownerId" | "personalBots">, runner: RunnerPlace, ctx?: DispatchCtx): boolean {
-  const placed = runner.machineId ? m.id === runner.machineId : labelsMatch(runner.labels, m.labels);
+  const placed = runner.machineIds?.length
+    ? runner.machineIds.includes(m.id)
+    : runner.machineId
+      ? m.id === runner.machineId
+      : labelsMatch(runner.labels, m.labels);
   if (!m.ownerId || !ctx) return placed;
   if (ctx.requestedFor === m.ownerId) return placed || m.personalBots?.has(ctx.botId) === true || ctx.fromMachine === m.id;
-  return ctx.requestedFor === null && runner.machineId === m.id && ctx.updatedBy === m.ownerId;
+  const hookPinned = runner.machineIds?.length ? runner.machineIds.includes(m.id) : runner.machineId === m.id;
+  return ctx.requestedFor === null && hookPinned && ctx.updatedBy === m.ownerId;
 }
 
 /**
@@ -450,8 +460,65 @@ export function reachable(machines: MachineView[], runner: RunnerPlace, ctx?: Di
 export function personalBlock(machines: MachineView[], runner: RunnerPlace, ctx: DispatchCtx): string | null {
   if (reachable(machines, runner, ctx)) return null;
   const would = machines.filter((m) => !m.revoked && m.ownerId && mayTake(m, runner) && (m.clis === undefined || hasRuntime(m, runner.runtime)));
-  const pinned = would.find((m) => m.id === runner.machineId);
+  const pinned = would.find((m) => m.id === runner.machineId || runner.machineIds?.includes(m.id));
   return (pinned ?? would[0])?.ownerId ?? null;
+}
+
+export type TargetOs = "macos" | "linux" | "windows";
+
+/** Front desk router hint or constraint for choosing among reachable computers. */
+export interface MachineTarget {
+  machineId?: string;
+  os?: TargetOs;
+  capabilities?: string[];
+  mode?: "must" | "prefer";
+  reason?: string;
+}
+
+export function normalizeOs(os: string | undefined): TargetOs | undefined {
+  if (!os) return undefined;
+  const v = os.trim().toLowerCase();
+  if (v === "macos" || v === "darwin" || v === "mac" || v === "osx") return "macos";
+  if (v === "linux") return "linux";
+  if (v === "windows" || v === "win32" || v === "win") return "windows";
+  return undefined;
+}
+
+export function hasTargetConstraint(t: MachineTarget | undefined): t is MachineTarget {
+  return Boolean(t && (t.machineId !== undefined || t.os !== undefined || (t.capabilities && t.capabilities.length > 0)));
+}
+
+export function matchTarget(m: MachineView, t: MachineTarget): boolean {
+  if (t.machineId !== undefined && m.id !== t.machineId) return false;
+  if (t.os !== undefined && normalizeOs(m.info?.os) !== t.os) return false;
+  if (t.capabilities && t.capabilities.length > 0) {
+    const have = new Set(m.capabilities ?? m.info?.capabilities ?? []);
+    if (!t.capabilities.every((c) => have.has(c))) return false;
+  }
+  return true;
+}
+
+export function formatMachinesForRouter(machines: MachineView[], now: number, prevMachineId?: string): string {
+  return machines
+    .map((m) => {
+      const parts = [`- id=${m.id}`, `name=${JSON.stringify(m.name)}`];
+      if (m.info?.os) parts.push(`os=${normalizeOs(m.info.os) ?? m.info.os}`);
+      if (m.info?.runsIn) parts.push(`runsIn=${m.info.runsIn}`);
+      const caps = m.capabilities ?? m.info?.capabilities;
+      if (caps && caps.length > 0) parts.push(`capabilities=[${caps.join(",")}]`);
+      const status = !isOnline(m, now)
+        ? "offline"
+        : !isHealthy(m, now)
+          ? `unhealthy:${unhealthyReason(m, now) ?? "unknown"}`
+          : activeRuns(m) >= runLimit(m)
+            ? `busy(${activeRuns(m)}/${runLimit(m)})`
+            : `online(${activeRuns(m)}/${runLimit(m)})`;
+      parts.push(`status=${status}`);
+      if (m.id === prevMachineId) parts.push("lastSession=true");
+      if (m.note) parts.push(`note=${JSON.stringify(m.note.replace(/\s+/g, " ").trim())}`);
+      return parts.join(" ");
+    })
+    .join("\n");
 }
 
 /**
@@ -573,6 +640,9 @@ export function toMachine(m: MachineView, createdBy: string, createdAt: number, 
   if (m.health) out.health = m.health;
   if (m.clis) out.clis = m.clis;
   if (m.github) out.github = m.github;
+  if (m.note) out.note = m.note;
+  const caps = m.capabilities ?? m.info?.capabilities;
+  if (caps && caps.length > 0) out.capabilities = caps;
   return out;
 }
 

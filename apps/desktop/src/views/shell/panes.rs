@@ -22,33 +22,40 @@ use crate::{
 /// Re-renders a page or pane entity when the provider or navigation
 /// changes. Feature tracks narrow this to what they read.
 pub fn watch<T: 'static>(services: &Services, cx: &mut Context<T>) -> Vec<Subscription> {
+    use crate::data::Change;
     vec![
-        cx.subscribe(&services.hub, |_, _, _: &Changes, cx| cx.notify()),
+        cx.subscribe(&services.hub, |_, _, changes: &Changes, cx| {
+            if changes.any(|c| !matches!(c, Change::Typing { .. } | Change::Draft { .. })) {
+                cx.notify();
+            }
+        }),
         cx.observe(&services.nav, |_, _, cx| cx.notify()),
     ]
 }
 
-/// The pane entities of one main window.
+/// The pane entities of one main window, constructed lazily on first open.
 pub struct Panes {
+    services: Services,
     nav: Entity<crate::app::Navigation>,
-    pub topic_rail: Entity<TopicRail>,
-    pub changes: Entity<ChangesPane>,
-    pub side_chat: Entity<SideChat>,
-    pub live: Entity<LivePane>,
-    pub artifact: Entity<ArtifactPane>,
-    pub group_info: Entity<GroupInfoPane>,
+    topic_rail: Option<Entity<TopicRail>>,
+    changes: Option<Entity<ChangesPane>>,
+    side_chat: Option<Entity<SideChat>>,
+    live: Option<Entity<LivePane>>,
+    artifact: Option<Entity<ArtifactPane>>,
+    group_info: Option<Entity<GroupInfoPane>>,
 }
 
 impl Panes {
-    pub fn new(services: &Services, window: &mut Window, cx: &mut App) -> Self {
+    pub fn new(services: &Services) -> Self {
         Self {
+            services: services.clone(),
             nav: services.nav.clone(),
-            topic_rail: cx.new(|cx| TopicRail::new(services.clone(), cx)),
-            changes: cx.new(|cx| ChangesPane::new(services.clone(), cx)),
-            side_chat: cx.new(|cx| SideChat::new(services.clone(), window, cx)),
-            live: cx.new(|cx| LivePane::new(services.clone(), cx)),
-            artifact: cx.new(|cx| ArtifactPane::new(services.clone(), cx)),
-            group_info: cx.new(|cx| GroupInfoPane::new(services.clone(), cx)),
+            topic_rail: None,
+            changes: None,
+            side_chat: None,
+            live: None,
+            artifact: None,
+            group_info: None,
         }
     }
 
@@ -60,15 +67,45 @@ impl Panes {
         pane_width(pane)
     }
 
-    fn view(&self, pane: &RightPane) -> Option<gpui::AnyView> {
+    fn view(
+        &mut self,
+        pane: &RightPane,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<gpui::AnyView> {
+        let s = &self.services;
         Some(match pane {
             RightPane::None => return None,
-            RightPane::TopicRail => self.topic_rail.clone().into(),
-            RightPane::Changes => self.changes.clone().into(),
-            RightPane::SideChat(_) => self.side_chat.clone().into(),
-            RightPane::Live(_) => self.live.clone().into(),
-            RightPane::Artifact { .. } => self.artifact.clone().into(),
-            RightPane::GroupInfo => self.group_info.clone().into(),
+            RightPane::TopicRail => self
+                .topic_rail
+                .get_or_insert_with(|| cx.new(|cx| TopicRail::new(s.clone(), cx)))
+                .clone()
+                .into(),
+            RightPane::Changes => self
+                .changes
+                .get_or_insert_with(|| cx.new(|cx| ChangesPane::new(s.clone(), cx)))
+                .clone()
+                .into(),
+            RightPane::SideChat(_) => self
+                .side_chat
+                .get_or_insert_with(|| cx.new(|cx| SideChat::new(s.clone(), window, cx)))
+                .clone()
+                .into(),
+            RightPane::Live(_) => self
+                .live
+                .get_or_insert_with(|| cx.new(|cx| LivePane::new(s.clone(), cx)))
+                .clone()
+                .into(),
+            RightPane::Artifact { .. } => self
+                .artifact
+                .get_or_insert_with(|| cx.new(|cx| ArtifactPane::new(s.clone(), cx)))
+                .clone()
+                .into(),
+            RightPane::GroupInfo => self
+                .group_info
+                .get_or_insert_with(|| cx.new(|cx| GroupInfoPane::new(s.clone(), cx)))
+                .clone()
+                .into(),
         })
     }
 
@@ -89,14 +126,15 @@ impl Panes {
     /// edge, the entrance, and a float over the page when the window has no
     /// room for it.
     pub fn render(
-        &self,
+        &mut self,
         pane: &RightPane,
         width: Pixels,
         floats: bool,
         active: bool,
-        cx: &App,
+        window: &mut Window,
+        cx: &mut App,
     ) -> Option<AnyElement> {
-        let view = self.view(pane)?;
+        let view = self.view(pane, window, cx)?;
         let kind = match pane {
             RightPane::None => "none",
             RightPane::TopicRail => "rail",

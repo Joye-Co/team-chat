@@ -7,11 +7,11 @@
 
 use std::{
     collections::HashMap,
-    sync::{Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 use chat_core::{
-    OutboxOp,
+    OutboxItem, OutboxOp,
     proto::{self, BlockRef, BlockRefInput},
 };
 
@@ -22,14 +22,35 @@ use crate::data::{
 
 const MAX_ENTRIES: usize = 5000;
 
+type PendingKey = (u64, u64, u64);
+type PendingRefsMap = HashMap<String, Arc<[BlockRef]>>;
+
 #[derive(Default)]
 pub struct RefsCache {
-    inner: Mutex<HashMap<String, Vec<BlockRef>>>,
+    inner: Mutex<HashMap<String, Arc<[BlockRef]>>>,
+    pending: Mutex<(PendingKey, PendingRefsMap)>,
+}
+
+fn empty_refs() -> Arc<[BlockRef]> {
+    static EMPTY: std::sync::OnceLock<Arc<[BlockRef]>> = std::sync::OnceLock::new();
+    EMPTY.get_or_init(|| Arc::from([])).clone()
+}
+
+fn arc_refs(v: Vec<BlockRef>) -> Arc<[BlockRef]> {
+    if v.is_empty() {
+        empty_refs()
+    } else {
+        Arc::from(v)
+    }
 }
 
 impl RefsCache {
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, Vec<BlockRef>>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Arc<[BlockRef]>>> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_pending(&self) -> MutexGuard<'_, (PendingKey, PendingRefsMap)> {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Keeps the references of the messages the timeline read (also an empty list, so a
@@ -40,7 +61,30 @@ impl RefsCache {
             map.clear();
         }
         for m in messages.iter().filter(|m| !m.id.is_empty()) {
-            map.insert(m.id.clone(), m.block_refs.clone().unwrap_or_default());
+            let entry = match &m.block_refs {
+                Some(r) if !r.is_empty() => Arc::from(r.as_slice()),
+                _ => empty_refs(),
+            };
+            map.insert(m.id.clone(), entry);
+        }
+    }
+
+    /// Keeps the references of outbox sends already read for a topic window.
+    pub fn remember_pending(&self, key: PendingKey, topic_id: &str, items: &[OutboxItem]) {
+        let mut guard = self.lock_pending();
+        if guard.0 != key || guard.1.len() >= MAX_ENTRIES {
+            guard.0 = key;
+            guard.1.clear();
+        }
+        for item in items {
+            let entry = match &item.op {
+                OutboxOp::Send {
+                    block_refs: Some(r),
+                    ..
+                } if !r.is_empty() => arc_refs(queued_refs(r, topic_id)),
+                _ => empty_refs(),
+            };
+            guard.1.insert(item.id.clone(), entry);
         }
     }
 }
@@ -81,7 +125,7 @@ impl CoreProvider {
     pub(super) fn message_block_refs_inner(&self, message: &Message) -> Vec<BlockRef> {
         if !message.id.is_empty() {
             if let Some(r) = self.shared.refs.lock().get(&message.id) {
-                return r.clone();
+                return if r.is_empty() { Vec::new() } else { r.to_vec() };
             }
             let Some(a) = self.account() else {
                 return Vec::new();
@@ -94,18 +138,37 @@ impl CoreProvider {
                 .flatten()
                 .and_then(|m| m.block_refs)
                 .unwrap_or_default();
+            let entry = arc_refs(refs);
             let mut map = self.shared.refs.lock();
             if map.len() >= MAX_ENTRIES {
                 map.clear();
             }
-            map.insert(message.id.clone(), refs.clone());
-            return refs;
+            let out = if entry.is_empty() {
+                Vec::new()
+            } else {
+                entry.to_vec()
+            };
+            map.insert(message.id.clone(), entry);
+            return out;
         }
-        // My message on its way: the outbox row holds what goes out.
+        // My message on its way: the outbox row (or an in-flight upload job) holds what goes out.
         let Some(a) = self.account() else {
             return Vec::new();
         };
-        match a.client.store().outbox_get(&message.client_msg_id) {
+        let pkey = (
+            a.generation,
+            a.client.store().revision(),
+            self.shared.files.jobs_stamp(),
+        );
+        {
+            let guard = self.shared.refs.lock_pending();
+            if guard.0 == pkey
+                && let Some(r) = guard.1.get(&message.client_msg_id)
+            {
+                return if r.is_empty() { Vec::new() } else { r.to_vec() };
+            }
+        }
+        let refs = match a.client.store().outbox_get(&message.client_msg_id) {
             Ok(Some(item)) => match &item.op {
                 OutboxOp::Send {
                     block_refs: Some(r),
@@ -113,8 +176,24 @@ impl CoreProvider {
                 } => queued_refs(r, &message.topic_id),
                 _ => Vec::new(),
             },
-            _ => Vec::new(),
+            _ => self
+                .job_block_refs(&message.client_msg_id)
+                .map(|r| queued_refs(&r, &message.topic_id))
+                .unwrap_or_default(),
+        };
+        let entry = arc_refs(refs);
+        let out = if entry.is_empty() {
+            Vec::new()
+        } else {
+            entry.to_vec()
+        };
+        let mut guard = self.shared.refs.lock_pending();
+        if guard.0 != pkey || guard.1.len() >= MAX_ENTRIES {
+            guard.0 = pkey;
+            guard.1.clear();
         }
+        guard.1.insert(message.client_msg_id.clone(), entry);
+        out
     }
 
     /// A send with references. With files, the upload job carries them to its send.
@@ -138,9 +217,9 @@ impl CoreProvider {
                 request.body.clone(),
                 request.mentions.clone(),
                 request.quote_of.clone(),
+                Some(refs.clone()),
             );
             if let Some(id) = job {
-                self.set_job_refs(&id, refs);
                 return id;
             }
         }

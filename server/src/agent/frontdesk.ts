@@ -3,6 +3,7 @@
 // (交代单) to the executor, ask one question, or let it be. Rules come first and need no model;
 // anything uncertain falls back to today's behavior (a run).
 import { z } from "zod";
+import { MAX_MACHINE_CAPABILITIES, MachineCapability } from "@chat/protocol";
 import type { ModelConfig } from "../aiservice/providers";
 import { type ToolSpec, callTool } from "../aiservice/tools";
 import type { CallOptions } from "../aiservice/providers";
@@ -23,6 +24,15 @@ export const Brief = z.object({
 });
 export type Brief = z.infer<typeof Brief>;
 
+export const MachineTargetSchema = z.object({
+  machineId: z.string().min(1).max(64).optional(),
+  os: z.enum(["macos", "linux", "windows"]).optional(),
+  capabilities: z.array(MachineCapability).max(MAX_MACHINE_CAPABILITIES).optional(),
+  mode: z.enum(["must", "prefer"]).optional(),
+  reason: z.string().max(300).optional(),
+});
+export type MachineTargetDecision = z.infer<typeof MachineTargetSchema>;
+
 export const Decision = z.object({
   action: z.enum(["reply", "dispatch", "ask", "skip"]),
   reason: z.string().max(500).default(""),
@@ -31,6 +41,8 @@ export const Decision = z.object({
   brief: Brief.optional(),
   /** 接 3.2, dispatch in a DM: the request is new work, so the executor starts a fresh session. */
   newTask: z.boolean().optional(),
+  /** Optional computer routing target when dispatching. */
+  target: MachineTargetSchema.optional(),
 });
 export type Decision = z.infer<typeof Decision>;
 
@@ -68,6 +80,27 @@ export const DECIDE_TOOL: ToolSpec = {
         description:
           "For dispatch in a direct conversation: true when the request is new work unrelated to the earlier work in this conversation (the executor starts a fresh session); false when it continues that work.",
       },
+      target: {
+        type: "object",
+        description:
+          "Optional computer selection when dispatching. Set only when the available computers differ or the request calls for a specific computer, OS, or capability.",
+        properties: {
+          machineId: { type: "string", description: "Id of the chosen computer from the available computers list." },
+          os: { type: "string", enum: ["macos", "linux", "windows"], description: "Required or preferred OS." },
+          capabilities: {
+            type: "array",
+            items: { type: "string" },
+            description: "Required or preferred host capabilities (e.g. sudo, docker).",
+          },
+          mode: {
+            type: "string",
+            enum: ["must", "prefer"],
+            description:
+              "must: only run on a matching computer (wait/queue if busy or offline). prefer: use a matching computer when available, else fall back.",
+          },
+          reason: { type: "string", description: "Short reason for choosing this computer target." },
+        },
+      },
     },
     required: ["action", "reason", "confidence"],
   },
@@ -87,6 +120,8 @@ export interface DecideInput {
   followUp?: boolean;
   /** 沉淀: the memory index (memory/inject.ts), reference material in the fixed prefix. */
   memory?: string;
+  /** Formatted reachable computers summary when multiple or specialized machines exist. */
+  machines?: string;
 }
 
 export function systemPrompt(i: Pick<DecideInput, "botName" | "role" | "memory">): string {
@@ -98,6 +133,8 @@ export function systemPrompt(i: Pick<DecideInput, "botName" | "role" | "memory">
     "- ask: the request cannot be started as it is (what or where is unclear) and the topic does not answer it. Ask one short question.",
     "- skip: nothing for this member to do (the message is for someone else, or needs no answer).",
     "When unsure between reply and dispatch, dispatch. Write replies short, in the language of the request, as the member (not as a front desk); a `mermaid` fence in a reply is drawn as a diagram.",
+    `${i.botName} is reached by an @, by a reply that quotes it, and, in a 话题 it worked in, by any later message without an @ from the person it worked for there; in the 群聊 only an @ reaches it. A question about how this team chat or its members behave (why something did or did not happen, whether a feature exists, how a rule works) needs the code: dispatch it.`,
+    "When dispatching with an `Available computers for this member` list, set `target` only if the request explicitly asks for a specific computer/OS/capability or clearly benefits from one (use `mode: \"must\"` for strict requirements so it waits rather than running on an incompatible machine; use `mode: \"prefer\"` when a match is preferred but fallback is okay). Leave `target` unset when any reachable computer works.",
     ...(i.memory ? ["", i.memory] : []),
   ].join("\n");
 }
@@ -107,6 +144,7 @@ export function userPrompt(i: DecideInput): string {
     `Topic: "${i.title}"${i.dm ? " (a direct conversation with you)" : ""}`,
     "The topic, oldest first:",
     i.context === "" ? "(empty)" : i.context,
+    ...(i.machines ? ["", "Available computers for this member:", i.machines] : []),
     "",
     `New request from ${i.requester}:`,
     i.request,

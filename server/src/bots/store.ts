@@ -24,6 +24,8 @@ export interface RunnerRow {
   machine_id?: string | null;
   /** Migration 0011; undefined on a database before it. */
   effort?: string | null;
+  /** Migration 0022; JSON array of machine ids. */
+  machine_ids?: string | null;
 }
 
 export function toRunner(r: RunnerRow): BotRunner {
@@ -40,6 +42,17 @@ export function toRunner(r: RunnerRow): BotRunner {
   if (r.base_branch) out.baseBranch = r.base_branch;
   if (r.model) out.model = r.model;
   if (r.machine_id) out.machineId = r.machine_id;
+  if (r.machine_ids) {
+    try {
+      const ids = JSON.parse(r.machine_ids) as unknown;
+      if (Array.isArray(ids)) {
+        const valid = ids.filter((x): x is string => typeof x === "string");
+        if (valid.length > 0) out.machineIds = valid;
+      }
+    } catch {
+      // ignore malformed JSON
+    }
+  }
   if (r.effort) out.effort = r.effort;
   return out;
 }
@@ -61,13 +74,15 @@ export interface MachineRow {
   owner_id?: string | null;
   /** Migration 0021_machine_limits: how many runs at once, set in the app; NULL = the daemon's own. */
   parallel_runs?: number | null;
+  /** Migration 0022_machine_routing: optional owner note about the machine. */
+  note?: string | null;
 }
 
 /** D1 rows joined with each link's live status. */
 export async function loadMachineViews(env: Env, opts: { includeRevoked?: boolean } = {}) {
   const [rows, checked] = await Promise.all([
     env.DB.prepare(
-      `SELECT id, name, labels, created_by, created_at, revoked_at, last_seen_at, owner_id, parallel_runs FROM machines
+      `SELECT id, name, labels, created_by, created_at, revoked_at, last_seen_at, owner_id, parallel_runs, note FROM machines
        ${opts.includeRevoked ? "" : "WHERE revoked_at IS NULL"} ORDER BY created_at, id`,
     ).all<MachineRow>(),
     env.DB.prepare("SELECT machine_id, bot_id, repo_path FROM machine_bots ORDER BY created_at, bot_id").all<{
@@ -94,6 +109,7 @@ export async function loadMachineViews(env: Env, opts: { includeRevoked?: boolea
         runningRuns: [],
       };
       if (row.parallel_runs) base.parallelRuns = row.parallel_runs;
+      if (row.note) base.note = row.note;
       if (row.owner_id) {
         base.ownerId = row.owner_id;
         base.personalBots = checkedBots.get(row.id) ?? new Map();
@@ -107,6 +123,7 @@ export async function loadMachineViews(env: Env, opts: { includeRevoked?: boolea
           connected: s.connected,
           lastHeartbeatAt: s.lastHeartbeatAt,
           info: s.info,
+          ...(s.info?.capabilities?.length ? { capabilities: s.info.capabilities } : {}),
           health: s.health,
           clis: s.clis,
           runningRuns: s.runningRuns,
@@ -141,6 +158,8 @@ export interface ManagedMachine {
   revoked_at: number | null;
   /** Migration 0021_machine_limits. */
   parallel_runs: number | null;
+  /** Migration 0022_machine_routing. */
+  note: string | null;
 }
 
 /**
@@ -154,7 +173,7 @@ export async function requireMachineManager(
   opts: { includeRevoked?: boolean } = {},
 ): Promise<ManagedMachine> {
   const row = await db
-    .prepare("SELECT id, name, owner_id, revoked_at, parallel_runs FROM machines WHERE id = ?")
+    .prepare("SELECT id, name, owner_id, revoked_at, parallel_runs, note FROM machines WHERE id = ?")
     .bind(machineId)
     .first<ManagedMachine>();
   if (!row || (row.revoked_at !== null && !opts.includeRevoked)) throw new ApiError("not_found", "machine not found");
@@ -187,8 +206,18 @@ export async function revokeMachines(
   for (const id of machineIds) {
     stmts.push(
       env.DB.prepare("UPDATE machines SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL").bind(now, id),
-      // Bots pinned to it go back to any machine with their labels.
-      env.DB.prepare("UPDATE bot_runners SET machine_id = NULL WHERE machine_id = ?").bind(id),
+      // Bots pinned to it go back to any machine with their labels (or remaining pool machines).
+      env.DB.prepare(
+        `UPDATE bot_runners
+         SET machine_id = CASE WHEN machine_id = ? THEN NULL ELSE machine_id END,
+             machine_ids = CASE
+               WHEN machine_ids IS NOT NULL AND EXISTS (SELECT 1 FROM json_each(machine_ids) j WHERE j.value = ?)
+               THEN NULLIF((SELECT json_group_array(j.value) FROM json_each(machine_ids) j WHERE j.value != ?), '[]')
+               ELSE machine_ids
+             END
+         WHERE machine_id = ?
+            OR (machine_ids IS NOT NULL AND EXISTS (SELECT 1 FROM json_each(machine_ids) j WHERE j.value = ?))`,
+      ).bind(id, id, id, id, id),
       env.DB.prepare("DELETE FROM machine_bots WHERE machine_id = ?").bind(id),
       auditStatement(env.DB, actor, { action: "machine.revoke", target: id }, now),
     );

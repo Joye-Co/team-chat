@@ -1,0 +1,11 @@
+{
+  "kind": "SetBotRunnerRequest",
+  "valid": false,
+  "description": "machineId must not be empty",
+  "value": {
+    "runtime": "claude",
+    "machineIds": [
+      ""
+    ]
+  }
+}

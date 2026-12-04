@@ -103,3 +103,48 @@ fn github_by_computer_fields_are_optional_and_open() {
     assert_eq!(feature::GITHUB_HOST, "github-host");
     assert!(GITHUB_UNAVAILABLE_REASONS.contains(&"off"));
 }
+
+#[test]
+fn machine_capabilities_notes_and_runner_pools() {
+    use chat_protocol::machine::{MAX_MACHINE_CAPABILITIES, MachineInfo, is_machine_capability};
+
+    assert_eq!(MAX_MACHINE_CAPABILITIES, 16);
+    assert!(is_machine_capability("sudo"));
+    assert!(is_machine_capability("docker"));
+    assert!(is_machine_capability("0a._-"));
+    assert!(is_machine_capability(&"a".repeat(32)));
+    assert!(!is_machine_capability(""));
+    assert!(!is_machine_capability(&"a".repeat(33)));
+    assert!(!is_machine_capability("Sudo"));
+    assert!(!is_machine_capability("_sudo"));
+    assert!(!is_machine_capability("has space"));
+
+    let info: MachineInfo = serde_json::from_value(json!({
+        "name": "linux-1",
+        "labels": [],
+        "daemonVersion": "1.4.0",
+        "os": "linux",
+        "arch": "x86_64",
+        "maxParallelRuns": 4
+    }))
+    .unwrap();
+    assert_eq!(info.capabilities, None);
+
+    let update_note: UpdateMachineRequest =
+        serde_json::from_value(json!({ "note": "ci" })).unwrap();
+    assert!(update_note.validate().is_ok());
+    let clear_note: UpdateMachineRequest = serde_json::from_value(json!({ "note": null })).unwrap();
+    assert!(clear_note.validate().is_ok());
+    assert_eq!(clear_note.note, Some(None));
+    let empty_update: UpdateMachineRequest = serde_json::from_value(json!({})).unwrap();
+    assert!(empty_update.validate().is_err());
+
+    let runner_keep: SetBotRunnerRequest =
+        serde_json::from_value(json!({ "runtime": "claude" })).unwrap();
+    assert_eq!(runner_keep.machine_ids, None);
+    assert!(runner_keep.validate().is_ok());
+    let runner_clear: SetBotRunnerRequest =
+        serde_json::from_value(json!({ "runtime": "claude", "machineIds": null })).unwrap();
+    assert_eq!(runner_clear.machine_ids, Some(None));
+    assert!(runner_clear.validate().is_ok());
+}

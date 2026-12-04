@@ -443,7 +443,14 @@ export abstract class DeskStall extends DeskEvents {
     const carried: { authorId: string; body: string }[] = [];
     for (const x of unread) if (await this.answerStartsRun(r, x.message_id)) carried.push({ authorId: x.author_id, body: x.body });
     this.sql.exec("UPDATE inputs SET accepted = 1 WHERE run_id = ? AND accepted = 0", r.id);
-    await this.start({ ...request.m, messageId: key, ackMessageId: ack, mentioned: true }, undefined, [...request.followUps, ...carried], r.id, request.brief);
+    await this.start(
+      { ...request.m, messageId: key, ackMessageId: ack, mentioned: true },
+      undefined,
+      [...request.followUps, ...carried],
+      r.id,
+      request.brief,
+      request.target ? { target: request.target } : {},
+    );
     const next = this.sql.exec<{ id: string }>("SELECT id FROM runs WHERE trigger_message_id = ?", key).toArray()[0];
     if (next) {
       this.sql.exec(

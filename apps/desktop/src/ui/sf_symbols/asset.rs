@@ -40,9 +40,10 @@ const SUPERSAMPLE: f32 = 2.;
 /// The largest backing scale of the screens, in hundredths (2x by default).
 static SCALE: AtomicU32 = AtomicU32::new(200);
 
+type RasterCache = HashMap<String, Option<Arc<[u8]>>>;
+
 /// The SVG bytes of each path drawn so far (`None`: no such symbol).
-static CACHE: LazyLock<Mutex<HashMap<String, Option<Arc<[u8]>>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static CACHE: LazyLock<Mutex<RasterCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// The scale masks are drawn for.
 pub fn scale() -> f32 {
@@ -255,7 +256,8 @@ fn fallback() -> Arc<[u8]> {
 }
 
 /// Draws every concept at the §6 sizes (and the Lucide override size) on a
-/// background thread, so the first frames find them cached.
+/// background thread, so the first frames find them cached. Primary main-window
+/// sizes go first, and `SymSize::TAB` is only prewarmed for tab symbols.
 pub fn prewarm(scale: f32) {
     set_scale(scale);
     let _ = std::thread::Builder::new()
@@ -263,16 +265,35 @@ pub fn prewarm(scale: f32) {
         .spawn(move || {
             let started = std::time::Instant::now();
             let mut paths: Vec<String> = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            let mut push = |p: String| {
+                if seen.insert(p.clone()) {
+                    paths.push(p);
+                }
+            };
+            // 1. Primary main-window sizes + gpui-component Lucide overrides first.
+            for (_, sym) in LUCIDE {
+                push(lucide_path(*sym));
+            }
             for &sym in Sym::ALL {
-                for size in SymSize::CONTEXTS {
-                    paths.push(path_at(sym, size, scale));
+                for size in [
+                    SymSize::SIDEBAR,
+                    SymSize::TOOLBAR,
+                    SymSize::INLINE,
+                    SymSize::INLINE_SMALL,
+                ] {
+                    push(path_at(sym, size, scale));
                 }
             }
-            // Toolbar and row buttons draw at 75 % of a 32 or 28 pt button.
+            // 2. Settings toolbar tabs (`SymSize::TAB` is only used by `settings::Page`).
+            for page in crate::views::settings::Page::ALL {
+                push(path_at(page.symbol(), SymSize::TAB, scale));
+            }
+            // 3. Toolbar and row buttons drawn at 75 % of a 32 or 28 pt button.
             for &sym in Sym::ALL {
                 for slot in [24., 21.] {
                     for size in [SymSize::TOOLBAR, SymSize::INLINE] {
-                        paths.push(path_at(
+                        push(path_at(
                             sym,
                             SymSize::new(size.point, slot, size.weight),
                             scale,
@@ -280,11 +301,6 @@ pub fn prewarm(scale: f32) {
                     }
                 }
             }
-            for (_, sym) in LUCIDE {
-                paths.push(lucide_path(*sym));
-            }
-            paths.sort();
-            paths.dedup();
             for p in &paths {
                 objc_pool(|| {
                     load(p);
@@ -410,7 +426,12 @@ mod tests {
                     .render_parsed(&tree, gpui::SvgSize::ExactSize(gpui::size(px, px)))
                     .expect("rasterizes");
                 let bytes = image.as_bytes(0).unwrap();
-                let ink = bytes.chunks_exact(4).filter(|p| p[3] > 128).count();
+                let ink = bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter(|p| p[3] > 128)
+                    .count();
                 assert!(ink > 0, "{} at {size:?} has ink", sym.name());
             }
         }

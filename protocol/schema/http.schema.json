@@ -40730,6 +40730,21 @@
               "type": "null"
             }
           ]
+        },
+        "machineIds": {
+          "anyOf": [
+            {
+              "maxItems": 32,
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -40797,6 +40812,14 @@
         "machineId": {
           "type": "string",
           "minLength": 1
+        },
+        "machineIds": {
+          "maxItems": 32,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
         }
       },
       "required": [
@@ -41244,6 +41267,18 @@
           "required": [
             "state"
           ]
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "capabilities": {
+          "maxItems": 16,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,31}$"
+          }
         }
       },
       "required": [
@@ -41275,6 +41310,10 @@
         },
         "personal": {
           "type": "boolean"
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 300
         }
       },
       "required": [
@@ -41549,6 +41588,18 @@
               "required": [
                 "state"
               ]
+            },
+            "note": {
+              "type": "string",
+              "maxLength": 300
+            },
+            "capabilities": {
+              "maxItems": 16,
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9._-]{0,31}$"
+              }
             }
           },
           "required": [
@@ -41839,6 +41890,18 @@
             "required": [
               "state"
             ]
+          },
+          "note": {
+            "type": "string",
+            "maxLength": 300
+          },
+          "capabilities": {
+            "maxItems": 16,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,31}$"
+            }
           }
         },
         "required": [
@@ -43528,6 +43591,14 @@
                   "type": "string",
                   "minLength": 1,
                   "maxLength": 16
+                },
+                "capabilities": {
+                  "maxItems": 16,
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9][a-z0-9._-]{0,31}$"
+                  }
                 }
               },
               "required": [
@@ -68823,6 +68894,17 @@
               "type": "integer",
               "minimum": 1,
               "maximum": 100
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "note": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 300
             },
             {
               "type": "null"

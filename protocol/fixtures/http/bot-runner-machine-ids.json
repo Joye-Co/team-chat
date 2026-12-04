@@ -1,0 +1,16 @@
+{
+  "kind": "BotRunner",
+  "valid": true,
+  "value": {
+    "botId": "01JBX0BOT000000000000000AC",
+    "runtime": "claude",
+    "labels": [],
+    "envAllowlist": [],
+    "enabled": true,
+    "updatedAt": 1762128000000,
+    "machineIds": [
+      "01JBX0MACHINE00000000000AV",
+      "01JBX0MACHINE00000000000AW"
+    ]
+  }
+}

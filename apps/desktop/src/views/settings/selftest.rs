@@ -237,16 +237,16 @@ async fn drive(services: Services, live: bool, cx: &mut AsyncApp) -> (bool, Valu
         Err(e) => return (false, json!({ "ok": false, "error": e })),
     };
 
-    // Every page can be shown.
+    // Every page can be shown. Use `show()` inside `handle.update` so every lazy
+    // pane is constructed synchronously without racing an unfocused paint timer.
     let mut pages_ok = true;
     for page in Page::ALL {
-        let shown = cx.update(|cx| {
-            view.update(cx, |v, cx| v.select(page, cx));
-            view.read(cx).page() == page
-        });
-        cx.background_executor()
-            .timer(Duration::from_millis(60))
-            .await;
+        let shown = handle
+            .update(cx, |_, window, cx| {
+                view.update(cx, |v, cx| v.show(page, window, cx));
+                view.read(cx).page() == page
+            })
+            .unwrap_or(false);
         pages_ok &= shown;
     }
     check(
@@ -255,7 +255,9 @@ async fn drive(services: Services, live: bool, cx: &mut AsyncApp) -> (bool, Valu
     );
 
     // 账号: save the profile through the pane.
-    let profile = cx.update(|cx| view.read(cx).account().clone());
+    let Some(profile) = cx.update(|cx| view.read(cx).account().cloned()) else {
+        return (false, json!({ "ok": false, "error": "account pane" }));
+    };
     let new_role = format!("自测 {}", chrono::Local::now().format("%H%M%S"));
     let old_role = me.role.clone().unwrap_or_default();
     let _ = handle.update(cx, |_, window, cx| {
@@ -379,7 +381,9 @@ async fn drive(services: Services, live: bool, cx: &mut AsyncApp) -> (bool, Valu
     let _ = handle.update(cx, |_, window, cx| window.close_all_dialogs(cx));
 
     // 成员: change the 身份 (所有者 only), deactivate and reactivate the outside bot member.
-    let members = cx.update(|cx| view.read(cx).members().clone());
+    let Some(members) = cx.update(|cx| view.read(cx).members().cloned()) else {
+        return (false, json!({ "ok": false, "error": "members pane" }));
+    };
     if let Some(b) = &bot_member {
         let id = b.member.id.clone();
         let level_of = |provider: &Arc<dyn ChatProvider>, id: &str| {
@@ -490,8 +494,12 @@ async fn drive(services: Services, live: bool, cx: &mut AsyncApp) -> (bool, Valu
         }),
     );
     let _ = handle.update(cx, |_, window, cx| window.close_all_dialogs(cx));
-    let machines = cx.update(|cx| view.read(cx).machines().clone());
-    cx.update(|cx| view.update(cx, |v, cx| v.select(Page::Machines, cx)));
+    let _ = handle.update(cx, |_, window, cx| {
+        view.update(cx, |v, cx| v.show(Page::Machines, window, cx));
+    });
+    let Some(machines) = cx.update(|cx| view.read(cx).machines().cloned()) else {
+        return (false, json!({ "ok": false, "error": "machines pane" }));
+    };
     let listed = match &created {
         Some(c) => {
             let id = c.machine.id.clone();
@@ -522,7 +530,7 @@ async fn drive(services: Services, live: bool, cx: &mut AsyncApp) -> (bool, Valu
     if let Some(group) = provider.groups().into_iter().next() {
         let before = provider.group_prefs(&group.id);
         let gid = group.id.clone();
-        let _ = provider.set_group_prefs(&gid, Some(!before.muted), None);
+        drop(provider.set_group_prefs(&gid, Some(!before.muted), None));
         let muted = wait_for(cx, |_| {
             (provider.group_prefs(&group.id).muted == !before.muted).then_some(())
         })
@@ -532,7 +540,7 @@ async fn drive(services: Services, live: bool, cx: &mut AsyncApp) -> (bool, Valu
         } else {
             NotifyLevel::None
         };
-        let _ = provider.set_group_prefs(&gid, None, Some(target));
+        drop(provider.set_group_prefs(&gid, None, Some(target)));
         let level = wait_for(cx, |_| {
             (provider.group_prefs(&group.id).notify == target).then_some(())
         })
@@ -541,7 +549,7 @@ async fn drive(services: Services, live: bool, cx: &mut AsyncApp) -> (bool, Valu
             "group_prefs_change",
             muted.and(level).ok_or("prefs not changed".into()),
         );
-        let _ = provider.set_group_prefs(&gid, Some(before.muted), Some(before.notify));
+        drop(provider.set_group_prefs(&gid, Some(before.muted), Some(before.notify)));
         let restored = wait_for(cx, |_| {
             (provider.group_prefs(&group.id) == before).then_some(())
         })
@@ -565,7 +573,9 @@ async fn drive(services: Services, live: bool, cx: &mut AsyncApp) -> (bool, Valu
     }
 
     // 通用: send diagnostics with a description.
-    let about = cx.update(|cx| view.read(cx).general().clone());
+    let Some(about) = cx.update(|cx| view.read(cx).general().cloned()) else {
+        return (false, json!({ "ok": false, "error": "general pane" }));
+    };
     let _ = handle.update(cx, |_, window, cx| {
         about.update(cx, |a, cx| {
             a.set_description("设置自测：发送诊断", window, cx);
@@ -706,8 +716,9 @@ pub fn open_mine_add(
 ) -> Result<AnyWindowHandle, String> {
     let (handle, view) = open_page(services, Page::Mine, cx)?;
     after_fit(handle, cx, move |window, cx| {
-        let board = view.read(cx).mine().clone();
-        board.update(cx, |b, cx| b.open_for_scene(false, window, cx));
+        if let Some(board) = view.read(cx).mine().cloned() {
+            board.update(cx, |b, cx| b.open_for_scene(false, window, cx));
+        }
     });
     Ok(handle)
 }
@@ -786,10 +797,11 @@ pub fn open_models(
     let (handle, view) = open_page(services, Page::General, cx)?;
     // Once the window has its height: the 模型 header stays at the top of the pane, in
     // light and dark alike, however long the sections above it turn out.
-    after_fit(handle, cx, move |_, cx| {
-        let general = view.read(cx).general().clone();
-        let scroll = view.read(cx).scroll_handle();
-        general.update(cx, |g, cx| g.show_models_at_top(scroll, cx));
+    after_fit(handle, cx, move |window, cx| {
+        if let Some(general) = view.read(cx).general().cloned() {
+            let scroll = view.read(cx).scroll_handle();
+            general.update(cx, |g, cx| g.show_models_at_top(scroll, window, cx));
+        }
     });
     Ok(handle)
 }
@@ -803,16 +815,17 @@ pub fn open_notifications_end(
 ) -> Result<AnyWindowHandle, String> {
     let (handle, view) = open_page(services, Page::Notifications, cx)?;
     after_fit(handle, cx, move |_, cx| {
-        let page = view.read(cx).notifications().clone();
-        page.update(cx, |p, cx| {
-            p.change(
-                |p| {
-                    p.digest_at = Some(crate::data::NotifyPreferences::DIGEST_DEFAULT);
-                    p.quiet_enabled = true;
-                },
-                cx,
-            )
-        });
+        if let Some(page) = view.read(cx).notifications().cloned() {
+            page.update(cx, |p, cx| {
+                p.change(
+                    |p| {
+                        p.digest_at = Some(crate::data::NotifyPreferences::DIGEST_DEFAULT);
+                        p.quiet_enabled = true;
+                    },
+                    cx,
+                )
+            });
+        }
         // The pane is taller than the window: show its end (勿扰).
         view.read(cx).scroll_to_end();
     });
@@ -849,17 +862,26 @@ pub fn open_ai_service(
     cx: &mut App,
 ) -> Result<AnyWindowHandle, String> {
     let (handle, view) = open_page(services, Page::General, cx)?;
-    after_fit(handle, cx, move |_, cx| {
-        let general = view.read(cx).general().clone();
-        // The section's header at the top of the pane: the answer and the buttons are
-        // under the fold otherwise.
-        let scroll = view.read(cx).scroll_handle();
-        general.update(cx, |g, cx| g.show_ai_at_top(scroll, cx));
-        // The panel reads the saved service when it is first drawn; 测试连接 needs it.
-        after_fit(handle, cx, move |_, cx| {
-            let ai = general.read(cx).ai_service().clone();
-            ai.update(cx, |p, cx| p.test(cx));
-        });
+    handle
+        .update(cx, |_, window, cx| {
+            if let Some(general) = view.read(cx).general().cloned() {
+                general.update(cx, |g, cx| g.show_ai_here(window, cx));
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    after_fit(handle, cx, move |window, cx| {
+        if let Some(general) = view.read(cx).general().cloned() {
+            // The section's header at the top of the pane: the answer and the buttons are
+            // under the fold otherwise.
+            let scroll = view.read(cx).scroll_handle();
+            general.update(cx, |g, cx| g.show_ai_at_top(scroll, window, cx));
+            // The panel reads the saved service when it is first drawn; 测试连接 needs it.
+            after_fit(handle, cx, move |_, cx| {
+                if let Some(ai) = general.read(cx).ai_service().cloned() {
+                    ai.update(cx, |p, cx| p.test(cx));
+                }
+            });
+        }
     });
     Ok(handle)
 }
@@ -872,26 +894,28 @@ pub fn open_ai_service_failed(
     cx: &mut App,
 ) -> Result<AnyWindowHandle, String> {
     let (handle, view) = open_page(services, Page::General, cx)?;
-    after_fit(handle, cx, move |_, cx| {
-        let general = view.read(cx).general().clone();
-        let scroll = view.read(cx).scroll_handle();
-        general.update(cx, |g, cx| g.show_ai_at_top(scroll, cx));
-        // The panel reads the saved service when it is first drawn: the draft goes in
-        // after that, or the saved values would replace it.
-        after_fit(handle, cx, move |window, cx| {
-            let ai = general.read(cx).ai_service().clone();
-            ai.update(cx, |p, cx| {
-                p.pick(crate::data::AiProviderKind::OpenaiCompatible, window, cx);
-                p.fill_for_test(
-                    "qwen-turbo",
-                    "https://dashscope.aliyuncs.com/compatible-mode/v1",
-                    "sk-bad-0000-test",
-                    window,
-                    cx,
-                );
-                p.test(cx);
+    after_fit(handle, cx, move |window, cx| {
+        if let Some(general) = view.read(cx).general().cloned() {
+            let scroll = view.read(cx).scroll_handle();
+            general.update(cx, |g, cx| g.show_ai_at_top(scroll, window, cx));
+            // The panel reads the saved service when it is first drawn: the draft goes in
+            // after that, or the saved values would replace it.
+            after_fit(handle, cx, move |window, cx| {
+                if let Some(ai) = general.read(cx).ai_service().cloned() {
+                    ai.update(cx, |p, cx| {
+                        p.pick(crate::data::AiProviderKind::OpenaiCompatible, window, cx);
+                        p.fill_for_test(
+                            "qwen-turbo",
+                            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                            "sk-bad-0000-test",
+                            window,
+                            cx,
+                        );
+                        p.test(cx);
+                    });
+                }
             });
-        });
+        }
     });
     Ok(handle)
 }
@@ -904,8 +928,9 @@ pub fn open_edit_profile(
 ) -> Result<AnyWindowHandle, String> {
     let (handle, view) = open_page(services, Page::Account, cx)?;
     after_fit(handle, cx, move |window, cx| {
-        let account = view.read(cx).account().clone();
-        AccountPage::open_edit(account, window, cx);
+        if let Some(account) = view.read(cx).account().cloned() {
+            AccountPage::open_edit(account, window, cx);
+        }
     });
     Ok(handle)
 }
@@ -918,8 +943,9 @@ pub fn open_email(
 ) -> Result<AnyWindowHandle, String> {
     let (handle, view) = open_page(services, Page::Account, cx)?;
     after_fit(handle, cx, move |window, cx| {
-        let account = view.read(cx).account().clone();
-        AccountPage::open_email_sheet(account, window, cx);
+        if let Some(account) = view.read(cx).account().cloned() {
+            AccountPage::open_email_sheet(account, window, cx);
+        }
     });
     Ok(handle)
 }
@@ -932,9 +958,10 @@ pub fn open_email_sending(
 ) -> Result<AnyWindowHandle, String> {
     let (handle, view) = open_page(services, Page::Account, cx)?;
     after_fit(handle, cx, move |window, cx| {
-        let account = view.read(cx).account().clone();
-        AccountPage::open_email_sheet(account.clone(), window, cx);
-        account.update(cx, |p, cx| p.preview_email_sending(window, cx));
+        if let Some(account) = view.read(cx).account().cloned() {
+            AccountPage::open_email_sheet(account.clone(), window, cx);
+            account.update(cx, |p, cx| p.preview_email_sending(window, cx));
+        }
     });
     Ok(handle)
 }
@@ -947,11 +974,12 @@ pub fn open_email_code(
 ) -> Result<AnyWindowHandle, String> {
     let (handle, view) = open_page(services, Page::Account, cx)?;
     after_fit(handle, cx, move |window, cx| {
-        let account = view.read(cx).account().clone();
-        AccountPage::open_email_sheet(account.clone(), window, cx);
-        account.update(cx, |p, cx| {
-            p.preview_email_sent("example.longname@example.com", window, cx)
-        });
+        if let Some(account) = view.read(cx).account().cloned() {
+            AccountPage::open_email_sheet(account.clone(), window, cx);
+            account.update(cx, |p, cx| {
+                p.preview_email_sent("example.longname@example.com", window, cx)
+            });
+        }
     });
     Ok(handle)
 }
@@ -964,12 +992,13 @@ pub fn open_email_resending(
 ) -> Result<AnyWindowHandle, String> {
     let (handle, view) = open_page(services, Page::Account, cx)?;
     after_fit(handle, cx, move |window, cx| {
-        let account = view.read(cx).account().clone();
-        AccountPage::open_email_sheet(account.clone(), window, cx);
-        account.update(cx, |p, cx| {
-            p.preview_email_sent("example.longname@example.com", window, cx);
-            p.preview_email_resending(cx);
-        });
+        if let Some(account) = view.read(cx).account().cloned() {
+            AccountPage::open_email_sheet(account.clone(), window, cx);
+            account.update(cx, |p, cx| {
+                p.preview_email_sent("example.longname@example.com", window, cx);
+                p.preview_email_resending(cx);
+            });
+        }
     });
     Ok(handle)
 }
@@ -982,12 +1011,13 @@ pub fn open_email_resent(
 ) -> Result<AnyWindowHandle, String> {
     let (handle, view) = open_page(services, Page::Account, cx)?;
     after_fit(handle, cx, move |window, cx| {
-        let account = view.read(cx).account().clone();
-        AccountPage::open_email_sheet(account.clone(), window, cx);
-        account.update(cx, |p, cx| {
-            p.preview_email_sent("example.longname@example.com", window, cx);
-            p.preview_email_resent(cx);
-        });
+        if let Some(account) = view.read(cx).account().cloned() {
+            AccountPage::open_email_sheet(account.clone(), window, cx);
+            account.update(cx, |p, cx| {
+                p.preview_email_sent("example.longname@example.com", window, cx);
+                p.preview_email_resent(cx);
+            });
+        }
     });
     Ok(handle)
 }
@@ -1000,7 +1030,9 @@ pub fn open_phone_qr(
 ) -> Result<AnyWindowHandle, String> {
     let (handle, view) = open_page(services, Page::Account, cx)?;
     after_fit(handle, cx, move |window, cx| {
-        let phone = view.read(cx).account().read(cx).phone().clone();
+        let Some(phone) = view.read(cx).account().map(|a| a.read(cx).phone().clone()) else {
+            return;
+        };
         super::account_phone::PhoneSignIn::open_qr_sheet(phone.clone(), window, cx);
         phone.update(cx, |p, cx| {
             p.preview_offer(
@@ -1026,8 +1058,9 @@ pub fn open_phone_code(
 ) -> Result<AnyWindowHandle, String> {
     let (handle, view) = open_page(services, Page::Account, cx)?;
     after_fit(handle, cx, move |window, cx| {
-        let phone = view.read(cx).account().read(cx).phone().clone();
-        super::account_phone::PhoneSignIn::open_code_sheet(phone, window, cx);
+        if let Some(phone) = view.read(cx).account().map(|a| a.read(cx).phone().clone()) {
+            super::account_phone::PhoneSignIn::open_code_sheet(phone, window, cx);
+        }
     });
     Ok(handle)
 }
@@ -1040,12 +1073,13 @@ pub fn open_profile_error(
 ) -> Result<AnyWindowHandle, String> {
     let (handle, view) = open_page(services, Page::Account, cx)?;
     after_fit(handle, cx, move |window, cx| {
-        let account = view.read(cx).account().clone();
-        AccountPage::open_edit(account.clone(), window, cx);
-        account.update(cx, |p, cx| {
-            p.set_values(" ", "", window, cx);
-            p.save(window, cx);
-        });
+        if let Some(account) = view.read(cx).account().cloned() {
+            AccountPage::open_edit(account.clone(), window, cx);
+            account.update(cx, |p, cx| {
+                p.set_values(" ", "", window, cx);
+                p.save(window, cx);
+            });
+        }
     });
     Ok(handle)
 }
@@ -1058,8 +1092,9 @@ pub fn open_sign_out(
 ) -> Result<AnyWindowHandle, String> {
     let (handle, view) = open_page(services, Page::Account, cx)?;
     after_fit(handle, cx, move |window, cx| {
-        let account = view.read(cx).account().clone();
-        AccountPage::confirm_sign_out(account, window, cx);
+        if let Some(account) = view.read(cx).account().cloned() {
+            AccountPage::confirm_sign_out(account, window, cx);
+        }
     });
     Ok(handle)
 }
@@ -1071,7 +1106,11 @@ pub fn open_device_remove(
     cx: &mut App,
 ) -> Result<AnyWindowHandle, String> {
     let (handle, view) = open_page(services, Page::Account, cx)?;
-    let account = view.read(cx).account().clone();
+    let account = view
+        .read(cx)
+        .account()
+        .cloned()
+        .ok_or_else(|| "account pane".to_string())?;
     cx.spawn(async move |cx| {
         cx.background_executor()
             .timer(Duration::from_millis(120))
@@ -1103,7 +1142,9 @@ pub fn open_email_remove(
     cx: &mut App,
 ) -> Result<AnyWindowHandle, String> {
     let (handle, view) = open_page(services, Page::Account, cx)?;
-    let account = view.read(cx).account().clone();
+    let Some(account) = view.read(cx).account().cloned() else {
+        return Err("account pane".into());
+    };
     cx.spawn(async move |cx| {
         cx.background_executor()
             .timer(Duration::from_millis(120))
@@ -1156,14 +1197,18 @@ pub fn open_devices_failed(
     cx: &mut App,
 ) -> Result<AnyWindowHandle, String> {
     let (handle, view) = open_page(services, Page::Account, cx)?;
-    let account = view.read(cx).account().clone();
+    let account = view
+        .read(cx)
+        .account()
+        .cloned()
+        .ok_or_else(|| "account pane".to_string())?;
     cx.spawn(async move |cx| {
         // After the first load, so it does not replace the state.
         wait_for(cx, |cx| {
             cx.update(|cx| account.read(cx).devices().map(|_| ()))
         })
         .await;
-        let _ = cx.update(|cx| {
+        cx.update(|cx| {
             account.update(cx, |a, cx| {
                 a.preview_devices_failed(crate::copy::settings::ERROR_OFFLINE, cx)
             })
@@ -1180,13 +1225,17 @@ pub fn open_machines_loading(
     cx: &mut App,
 ) -> Result<AnyWindowHandle, String> {
     let (handle, view) = open_page(services, Page::Machines, cx)?;
-    let machines = view.read(cx).machines().clone();
+    let machines = view
+        .read(cx)
+        .machines()
+        .cloned()
+        .ok_or_else(|| "machines pane".to_string())?;
     cx.spawn(async move |cx| {
         wait_for(cx, |cx| {
             cx.update(|cx| machines.read(cx).machines().map(|_| ()))
         })
         .await;
-        let _ = cx.update(|cx| machines.update(cx, |m, cx| m.preview_loading(cx)));
+        cx.update(|cx| machines.update(cx, |m, cx| m.preview_loading(cx)));
     })
     .detach();
     Ok(handle)
@@ -1711,6 +1760,24 @@ pub fn open_computers_rename(
     )
 }
 
+/// 电脑 › my computer › 用途说明….
+pub fn open_computers_note(
+    services: Services,
+    _content: gpui::Size<gpui::Pixels>,
+    cx: &mut App,
+) -> Result<AnyWindowHandle, String> {
+    open_with_dialog(
+        services,
+        Page::Machines,
+        |s, w, cx| {
+            if let Some(m) = my_computer(&s) {
+                super::machine_actions::open_note(s, &m, noop_after(), w, cx);
+            }
+        },
+        cx,
+    )
+}
+
 /// 电脑 › 添加电脑 as an admin in a team: the system and 谁用这台电脑.
 pub fn open_computers_add_admin(
     services: Services,
@@ -1836,6 +1903,12 @@ pub const COMPUTER_SCENES: &[Scene] = &[
         "Settings: 电脑 › my computer › 改名…",
         Member,
         open_computers_rename
+    ),
+    computers_scene!(
+        "computers-note",
+        "Settings: 电脑 › my computer › 用途说明…",
+        Member,
+        open_computers_note
     ),
     computers_scene!(
         "computers-stop-this",

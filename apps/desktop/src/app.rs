@@ -244,7 +244,7 @@ pub struct Navigation {
     pub rail_mode: RailMode,
     /// Where an 产出 page was opened from (the place and the open 话题), so its back
     /// button returns there. Set when the page opens from somewhere else.
-    pub artifact_return: Option<(Option<Place>, Option<(GroupId, TopicId)>)>,
+    pub artifact_return: Option<ArtifactReturn>,
     /// Places left behind and ahead (⌘[ / ⌘]).
     history: crate::history::History<Location>,
     /// The next move is a step of a walk with ↑↓ through the sidebar.
@@ -253,6 +253,8 @@ pub struct Navigation {
     /// instead of keeping it, so ⌘[ goes back to where the walk began.
     walking: bool,
 }
+
+pub type ArtifactReturn = (Option<Place>, Option<(GroupId, TopicId)>);
 
 /// One place of the window's history: the place and the open 话题.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -544,6 +546,7 @@ impl Navigation {
 
     /// Opens `pane` by itself (a run started, the first 产出 came), once per
     /// 话题 and never after the user closed the pane there (§8.1 rule).
+    #[allow(dead_code)]
     pub fn auto_open_pane(&mut self, pane: RightPane, cx: &mut Context<Self>) {
         let Some(topic) = self.topic.clone() else {
             return;
@@ -782,6 +785,7 @@ pub struct Services {
     pub hub: Entity<ChangeHub>,
     pub nav: Entity<Navigation>,
     /// Keeps the live statuses of member characters (`characters::StatusBoard`).
+    #[allow(dead_code)]
     pub characters: Entity<crate::characters::StatusTracker>,
 }
 
@@ -839,7 +843,9 @@ pub struct RootView {
     pages: Pages,
     panes: Panes,
     login: Entity<LoginView>,
+    #[allow(dead_code)]
     banner: Entity<ConnectionBanner>,
+    #[allow(dead_code)]
     update_banner: Entity<crate::updater::banner::UpdateBanner>,
     first_frame: Option<FirstFrameHook>,
     /// v12/shell: draw as an inactive window (a self-test scene).
@@ -926,6 +932,12 @@ impl RootView {
         crate::views::banners::register(update_banner.clone(), banner.clone(), cx);
         let timeline = cx.new(|cx| TimelineView::new(services.clone(), cx));
         let composer = cx.new(|cx| ComposerView::new(services.clone(), window, cx));
+        // The v2 shell draws its own header bar and uses the v2 timeline/composer style.
+        timeline.update(cx, |t, cx| {
+            t.set_show_header(false, cx);
+            t.set_v2(true, cx);
+        });
+        composer.update(cx, |c, cx| c.set_v2(true, cx));
         // 回复, a click on an avatar and 重新编辑 land in the composer.
         let composer_for_timeline = composer.clone();
         subscriptions.push(cx.subscribe_in(
@@ -959,8 +971,8 @@ impl RootView {
                 });
             },
         ));
-        let pages = Pages::new(&services, timeline.clone(), composer.clone(), cx);
-        let panes = Panes::new(&services, window, cx);
+        let pages = Pages::new(&services, timeline.clone(), composer.clone());
+        let panes = Panes::new(&services);
         let rail = cx.new(|cx| RailView::new(services.clone(), window, cx));
         let services_for_account = services.clone();
         // --- v12/behavior ---
@@ -1021,6 +1033,7 @@ impl RootView {
         &self.services
     }
 
+    #[allow(dead_code)]
     pub fn login(&self) -> &Entity<LoginView> {
         &self.login
     }
@@ -1040,10 +1053,12 @@ impl RootView {
         &self.composer
     }
 
+    #[allow(dead_code)]
     pub fn pages(&self) -> &Pages {
         &self.pages
     }
 
+    #[allow(dead_code)]
     pub fn panes(&self) -> &Panes {
         &self.panes
     }
@@ -1480,7 +1495,7 @@ impl RootView {
             .render(page, &pane, leading, active, &self.services, window, cx);
         let pane_el = if floats || right >= 1. {
             self.panes
-                .render(&drawn_pane, full_pane_w, floats, active, cx)
+                .render(&drawn_pane, full_pane_w, floats, active, window, cx)
                 .map(|el| {
                     if right < 1. {
                         div().opacity(right).child(el).into_any_element()
@@ -1491,7 +1506,7 @@ impl RootView {
         } else {
             // The column clips the pane at its full width while it slides.
             self.panes
-                .render(&drawn_pane, full_pane_w, false, active, cx)
+                .render(&drawn_pane, full_pane_w, false, active, window, cx)
                 .map(|el| {
                     div()
                         .flex_none()

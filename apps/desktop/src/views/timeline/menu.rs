@@ -37,6 +37,25 @@ pub fn message_link(message: &Message) -> String {
     )
 }
 
+pub(super) fn build_for_key(
+    menu: PopupMenu,
+    view: WeakEntity<TimelineView>,
+    key: &str,
+    from_toolbar: bool,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let Some(entity) = view.upgrade() else {
+        return menu;
+    };
+    let Some((msg, can_edit, can_recall)) = entity.read(cx).message_by_key(key).map(|m| {
+        let this = entity.read(cx);
+        (m.clone(), this.can_edit(m), this.can_recall(m))
+    }) else {
+        return menu;
+    };
+    build(menu, view, &msg, can_edit, can_recall, from_toolbar, cx)
+}
+
 pub(super) fn build(
     menu: PopupMenu,
     view: WeakEntity<TimelineView>,

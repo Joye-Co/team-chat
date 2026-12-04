@@ -374,6 +374,25 @@ expect fail "no released Linux daemon and no cargo stops" env HOME="$NO_CARGO" P
 cp "$WORK/out.log" "$WORK/said.log"
 expect ok "and says what to do" grep -q "no released Linux daemon in o/r and no cargo" "$WORK/said.log"
 
+# --- scripts/runner/host-setup-direct.sh: syntax, options and --dry-run -------------------------
+DIRECT="$ROOT/scripts/runner/host-setup-direct.sh"
+expect ok "host-setup-direct.sh syntax checks" bash -n "$DIRECT"
+expect ok "host-setup-direct.sh --help" "$DIRECT" --help
+expect ok "host-setup-direct.sh --help prints its header and nothing else" bash -c \
+  '[ -s "$1" ] && ! grep -qE "^#|^set -|^error:" "$1" && [ "$(tail -n 1 "$1")" = "$(awk "NR > 1 && !/^#/ { exit } { l = \$0 } END { sub(/^# ?/, \"\", l); print l }" "$2")" ]' \
+  _ "$WORK/prev.log" "$DIRECT"
+expect fail "host-setup-direct.sh refuses an unknown flag" "$DIRECT" --unknown-flag
+expect fail "host-setup-direct.sh refuses --user without a value" "$DIRECT" --user
+expect fail "host-setup-direct.sh refuses root as --user" "$DIRECT" --user root
+expect fail "host-setup-direct.sh refuses relative --work-root" "$DIRECT" --work-root relative/runs
+expect fail "host-setup-direct.sh refuses invalid --daemon-version" "$DIRECT" --daemon-version 1.2
+expect ok "host-setup-direct.sh --dry-run (defaults)" "$DIRECT" --dry-run
+expect ok "dry-run defaults include sudo, docker and omit [vm]" bash -c \
+  'grep -q "NOPASSWD:ALL" "$1" && grep -q "usermod -aG docker agent" "$1" && ! grep -qE "^\[vm\]" "$1"' _ "$WORK/prev.log"
+expect ok "host-setup-direct.sh --dry-run --no-sudo --no-docker" "$DIRECT" --dry-run --user alice --no-sudo --no-docker --work-root /data/runs --daemon-version v1.4.0
+expect ok "dry-run with --no-sudo --no-docker skips both and uses custom options" bash -c \
+  'grep -q "user:           alice" "$1" && ! grep -q "NOPASSWD:ALL" "$1" && ! grep -q "usermod -aG docker" "$1" && grep -q "work_root = \"/data/runs\"" "$1" && grep -q -- "--version 1.4.0" "$1"' _ "$WORK/prev.log"
+
 # --- a release is for both systems --------------------------------------------------------------
 # The preflight of a release, as a dry run prints it ("would stop: ..."): never a real run here.
 plan() { "$R" 9.9.9 --env staging --dry-run "$@" 2>&1; }
