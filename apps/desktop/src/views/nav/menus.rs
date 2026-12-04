@@ -234,6 +234,7 @@ pub fn run_dock_action(index: usize, cx: &mut App) {
 /// window list and the menu search are missing.
 fn set_menus(menus: Vec<Menu>, cx: &mut App) {
     cx.set_menus(menus);
+    crate::views::settings::bump_keymap_gen();
     register_system_menus();
     #[cfg(not(target_os = "macos"))]
     reload_window_menu_bar(cx);

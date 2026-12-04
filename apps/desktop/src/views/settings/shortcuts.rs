@@ -5,7 +5,11 @@
 //! settings. It reads the menus and the key bindings themselves, so it never
 //! disagrees with the menu bar.
 
-use std::{cell::RefCell, collections::BTreeMap};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use gpui::{
     Action, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
@@ -31,6 +35,7 @@ use crate::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShortcutGroup {
     pub menu: SharedString,
+    menu_lower: String,
     pub rows: Vec<ShortcutRow>,
 }
 
@@ -39,12 +44,28 @@ pub struct ShortcutGroup {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShortcutRow {
     pub name: SharedString,
+    name_lower: String,
     pub action: String,
     pub keys: Option<String>,
+    keys_lower: Option<String>,
+    caps: Vec<String>,
+}
+
+static KEYMAP_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Invalidates cached menu/shortcut rows when menus or bindings change.
+pub fn bump_keymap_gen() {
+    KEYMAP_GEN.fetch_add(1, Ordering::Release);
 }
 
 pub struct ShortcutsPage {
     filter: Entity<InputState>,
+    /// Cached menu groups so scroll frames do not rebuild `app_menus()` and scan the keymap.
+    groups: Vec<ShortcutGroup>,
+    groups_gen: u64,
+    /// Cached filtered groups for `(groups_gen, query)` so scrolling does zero string work.
+    filtered: Vec<ShortcutGroup>,
+    filtered_for: Option<(u64, String)>,
     /// The action whose shortcut is being recorded.
     recording: Option<String>,
     /// Why the last key press was refused while recording.
@@ -58,8 +79,14 @@ impl ShortcutsPage {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder(s::SHORTCUTS_FILTER));
         let subscriptions = vec![cx.observe(&filter, |_, _, cx| cx.notify())];
+        let groups_gen = KEYMAP_GEN.load(Ordering::Acquire);
+        let groups = shortcut_groups(cx);
         Self {
             filter,
+            filtered: groups.clone(),
+            filtered_for: Some((groups_gen, String::new())),
+            groups,
+            groups_gen,
             recording: None,
             refused: None,
             intercept: None,
@@ -120,7 +147,7 @@ impl ShortcutsPage {
     /// The shortcut of one row: its key caps (or 未设置) on a quiet button
     /// that starts recording; while recording, the prompt (or why a key was
     /// refused) in a focused field-like pill.
-    fn control(&self, row: &ShortcutRow, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn control(&self, row: &ShortcutRow, custom: bool, cx: &mut Context<Self>) -> gpui::AnyElement {
         let k = native_colors(cx);
         let id = SharedString::from(format!("shortcut-{}", row.action));
         if self.recording.as_deref() == Some(row.action.as_str()) {
@@ -148,20 +175,20 @@ impl ShortcutsPage {
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| this.stop(cx)))
                 .into_any_element();
         }
-        let custom = prefs::get().shortcuts.contains_key(&row.action);
         let action = row.action.clone();
-        let keys: gpui::AnyElement = match &row.keys {
-            Some(keys) => div()
+        let keys: gpui::AnyElement = if !row.caps.is_empty() {
+            div()
                 .flex()
                 .items_center()
                 .gap(space::S4)
-                .children(shortcut_caps(keys).into_iter().map(KeyCap::new))
-                .into_any_element(),
-            None => div()
+                .children(row.caps.iter().cloned().map(KeyCap::new))
+                .into_any_element()
+        } else {
+            div()
                 .n_body()
                 .text_color(k.tertiary)
                 .child(s::SHORTCUT_NONE)
-                .into_any_element(),
+                .into_any_element()
         };
         let edit = row_button(id, cx)
             .w_auto()
@@ -318,8 +345,10 @@ pub fn shortcut_groups(cx: &App) -> Vec<ShortcutGroup> {
         let mut rows = Vec::new();
         collect(&menu.items, &keymap, &mut rows);
         if !rows.is_empty() {
+            let menu_lower = menu.name.to_lowercase();
             out.push(ShortcutGroup {
                 menu: menu.name.clone(),
+                menu_lower,
                 rows,
             });
         }
@@ -339,10 +368,15 @@ fn collect(items: &[gpui::MenuItem], keymap: &gpui::Keymap, rows: &mut Vec<Short
                         [stroke] => Some(shortcut_text(stroke.modifiers(), stroke.key())),
                         _ => None,
                     });
+                let caps = keys.as_deref().map(shortcut_caps).unwrap_or_default();
+                let keys_lower = keys.as_deref().map(str::to_lowercase);
                 rows.push(ShortcutRow {
+                    name_lower: name.to_lowercase(),
                     name: name.clone(),
                     action: action.name().to_string(),
                     keys,
+                    keys_lower,
+                    caps,
                 });
             }
             gpui::MenuItem::Submenu(menu) => collect(&menu.items, keymap, rows),
@@ -413,6 +447,7 @@ fn rebind(changed: &BTreeMap<String, String>, cx: &mut App) {
         }
     }
     crate::views::nav::menus::refresh(cx);
+    KEYMAP_GEN.fetch_add(1, Ordering::Release);
 }
 
 /// Saves `source` ("" = none) as the shortcut of `action` and binds it.
@@ -485,31 +520,71 @@ fn taken_by(source: &str, action: &str, cx: &App) -> Option<String> {
 
 impl Render for ShortcutsPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let query = self.filter.read(cx).value().trim().to_lowercase();
-        let groups: Vec<ShortcutGroup> = shortcut_groups(cx)
-            .into_iter()
-            .filter_map(|mut g| {
-                if !query.is_empty() && !g.menu.to_lowercase().contains(&query) {
-                    g.rows.retain(|r| {
-                        r.name.to_lowercase().contains(&query)
-                            || r.keys
-                                .as_deref()
-                                .is_some_and(|k| k.to_lowercase().contains(&query))
-                    });
-                }
-                (!g.rows.is_empty()).then_some(g)
-            })
-            .collect();
-        let empty = groups.is_empty();
-        let any_custom = !prefs::get().shortcuts.is_empty();
-        let sections: Vec<_> = groups
-            .into_iter()
+        let now_gen = KEYMAP_GEN.load(Ordering::Acquire);
+        if self.groups_gen != now_gen {
+            self.groups = shortcut_groups(cx);
+            self.groups_gen = now_gen;
+            self.filtered_for = None;
+        }
+        let raw_query = self.filter.read(cx).value();
+        let trimmed = raw_query.trim();
+        let needs_refilter = match &self.filtered_for {
+            Some((g, q)) => {
+                *g != self.groups_gen
+                    || (trimmed.is_empty() != q.is_empty())
+                    || (!trimmed.is_empty() && *q != trimmed.to_lowercase())
+            }
+            None => true,
+        };
+        if needs_refilter {
+            let query = if trimmed.is_empty() {
+                String::new()
+            } else {
+                trimmed.to_lowercase()
+            };
+            self.filtered = if query.is_empty() {
+                self.groups.clone()
+            } else {
+                self.groups
+                    .iter()
+                    .filter_map(|g| {
+                        if g.menu_lower.contains(&query) {
+                            return Some(g.clone());
+                        }
+                        let rows: Vec<ShortcutRow> = g
+                            .rows
+                            .iter()
+                            .filter(|r| {
+                                r.name_lower.contains(&query)
+                                    || r.keys_lower.as_ref().is_some_and(|k| k.contains(&query))
+                            })
+                            .cloned()
+                            .collect();
+                        (!rows.is_empty()).then(|| ShortcutGroup {
+                            menu: g.menu.clone(),
+                            menu_lower: g.menu_lower.clone(),
+                            rows,
+                        })
+                    })
+                    .collect()
+            };
+            self.filtered_for = Some((self.groups_gen, query));
+        }
+        let empty = self.filtered.is_empty();
+        let custom_set = prefs::custom_shortcut_actions();
+        let any_custom = !custom_set.is_empty();
+        let sections: Vec<_> = self
+            .filtered
+            .iter()
             .map(|g| {
-                let title = SectionTitle::new(g.menu);
+                let title = SectionTitle::new(g.menu.clone());
                 let rows: Vec<_> = g
                     .rows
                     .iter()
-                    .map(|r| FormRow::new(r.name.clone()).control(self.control(r, cx)))
+                    .map(|r| {
+                        let is_custom = custom_set.contains(&r.action);
+                        FormRow::new(r.name.clone()).control(self.control(r, is_custom, cx))
+                    })
                     .collect();
                 widgets::section(title, GroupedForm::new().rows(rows))
             })
@@ -594,7 +669,7 @@ mod tests {
     /// holds is refused, and 恢复默认 puts the default back.
     #[gpui::test]
     fn a_recorded_key_becomes_the_shortcut(cx: &mut gpui::TestAppContext) {
-        use gpui::{AppContext as _, VisualTestContext};
+        use gpui::VisualTestContext;
         prefs::stop_saving();
         cx.update(|cx| {
             gpui_component::init(cx);
@@ -603,7 +678,7 @@ mod tests {
                 KeyBinding::new(crate::secondary!("q"), crate::app::Quit, None),
             ]);
         });
-        let (page, cx) = cx.add_window_view(|window, cx| ShortcutsPage::new(window, cx));
+        let (page, cx) = cx.add_window_view(ShortcutsPage::new);
         let cx: &mut VisualTestContext = cx;
         let settings = crate::app::OpenSettings.name().to_string();
         let keys = |cx: &mut VisualTestContext| {

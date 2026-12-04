@@ -27,7 +27,8 @@ use crate::{
 };
 
 /// What the pinned card shows.
-enum Pinned {
+#[derive(Clone)]
+pub(super) enum Pinned {
     /// Review of the 话题's change: PR number, files, who merges.
     Review {
         number: u32,
@@ -169,6 +170,7 @@ impl TopicPage {
         if self.pinned_busy {
             return;
         }
+        self.pinned_cache = None;
         let reply = self.services.provider.approve_changes(&g, &t);
         self.await_pinned(reply, c::APPROVE_REFUSED, window, cx);
     }
@@ -177,6 +179,7 @@ impl TopicPage {
         if self.pinned_busy {
             return;
         }
+        self.pinned_cache = None;
         let reply = self.services.provider.withdraw_changes_approval(&g, &t);
         self.await_pinned(reply, c::WITHDRAW_REFUSED, window, cx);
     }
@@ -196,6 +199,7 @@ impl TopicPage {
             let result = reply.await.unwrap_or(Err(AdminError::Other));
             let _ = this.update(cx, |this, cx| {
                 this.pinned_busy = false;
+                this.pinned_cache = None;
                 cx.notify();
             });
             if let Err(e) = result {
@@ -245,7 +249,14 @@ impl TopicPage {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let k = native_colors(cx);
-        let state = self.pinned_state(g, t)?;
+        let state = match &self.pinned_cache {
+            Some(((cg, ct), cached)) if cg == g && ct == t => cached.clone(),
+            _ => {
+                let s = self.pinned_state(g, t);
+                self.pinned_cache = Some(((g.to_string(), t.to_string()), s.clone()));
+                s
+            }
+        }?;
         // R2-09, A5: while the ask's card is on screen it is the one surface
         // of its question and actions; the banner shows again once the card
         // scrolls away.

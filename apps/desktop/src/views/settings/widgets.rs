@@ -549,6 +549,7 @@ pub fn secret_block(
     let value: SharedString = value.to_string().into();
     // Known from the frame before: a line is wider than the box.
     let scrolls = scroll.max_offset().x > Pixels::ZERO;
+    let value_id = ElementId::from(SharedString::from(format!("{id}-value")));
     field(
         label,
         div()
@@ -571,7 +572,7 @@ pub fn secret_block(
                     .min_w(Pixels::ZERO)
                     .child(
                         div()
-                            .id(SharedString::from(format!("{id}-value")))
+                            .id(value_id.clone())
                             .w_full()
                             .flex()
                             .overflow_x_scroll()
@@ -594,10 +595,11 @@ pub fn secret_block(
                     )
                     .when(scrolls, |d| {
                         d.child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .child(Scrollbar::horizontal(scroll).mode(ScrollbarMode::Always)),
+                            div().absolute().inset_0().child(
+                                Scrollbar::horizontal(scroll)
+                                    .id(crate::ui::native::blocks::scrollbar_id(&value_id))
+                                    .mode(ScrollbarMode::Always),
+                            ),
                         )
                     }),
             )
@@ -1014,6 +1016,7 @@ pub struct ItemRow {
     title_lead: Option<AnyElement>,
     description: Option<SharedString>,
     facts: Vec<SharedString>,
+    note: Option<SharedString>,
     meta: Option<SharedString>,
     value: Option<AnyElement>,
     menu: Option<AnyElement>,
@@ -1029,6 +1032,7 @@ impl ItemRow {
             title_lead: None,
             description: None,
             facts: Vec::new(),
+            note: None,
             meta: None,
             value: None,
             menu: None,
@@ -1060,6 +1064,15 @@ impl ItemRow {
     /// value (2.21).
     pub fn facts(mut self, facts: Vec<String>) -> Self {
         self.facts = facts.into_iter().map(SharedString::from).collect();
+        self
+    }
+
+    /// An optional third-line note under `description` / `facts`.
+    pub fn note(mut self, text: impl Into<SharedString>) -> Self {
+        let t = text.into();
+        if !t.is_empty() {
+            self.note = Some(t);
+        }
         self
     }
 
@@ -1147,7 +1160,8 @@ impl gpui::RenderOnce for ItemRow {
         use crate::ui::native::{NativeType as _, metrics, native_colors, tokens};
         use gpui::InteractiveElement as _;
         let k = native_colors(cx);
-        let two_line = self.description.is_some() || !self.facts.is_empty();
+        let has_note = self.note.is_some();
+        let two_line = self.description.is_some() || !self.facts.is_empty() || has_note;
         // TruncText: one line, "…", the full value in a tooltip only when
         // the line was cut (2.21).
         let title = crate::ui::truncate::TruncText::new(self.title.clone())
@@ -1172,13 +1186,24 @@ impl gpui::RenderOnce for ItemRow {
                 .into_any_element()
             })
         });
+        let note = self.note.clone().map(|n| {
+            crate::ui::truncate::TruncText::new(n)
+                .id(ElementId::Name(format!("{}-note", self.id).into()))
+                .n_subheadline()
+                .text_color(k.secondary)
+        });
         div()
             .id(self.id)
             .w_full()
-            .h(if two_line {
-                crate::ui::native::tokens::height::FORM_ROW_TWO
-            } else {
-                metrics::FORM_ROW
+            .map(|d| {
+                if has_note {
+                    d.min_h(crate::ui::native::tokens::height::FORM_ROW_TWO)
+                        .py(tokens::space::S10)
+                } else if two_line {
+                    d.h(crate::ui::native::tokens::height::FORM_ROW_TWO)
+                } else {
+                    d.h(metrics::FORM_ROW)
+                }
             })
             .px(metrics::FORM_ROW_INSET)
             .flex()
@@ -1207,7 +1232,8 @@ impl gpui::RenderOnce for ItemRow {
                             .child(title)
                             .children(self.title_lead.map(|el| div().flex_none().child(el))),
                     )
-                    .children(description),
+                    .children(description)
+                    .children(note),
             )
             .children(self.meta.map(|t| {
                 div()
@@ -1421,12 +1447,13 @@ fn capped(
     // few points has nothing to scroll to and gets no thumb.
     let shown =
         outset == Pixels::ZERO || scroll.max_offset().y > crate::ui::native::tokens::space::S4;
+    let id: ElementId = id.into();
     div()
         .relative()
         .w_full()
         .child(
             div()
-                .id(id)
+                .id(id.clone())
                 .w_full()
                 .max_h(max_h)
                 .overflow_y_scroll()
@@ -1441,7 +1468,9 @@ fn capped(
                 .bottom_0()
                 .w(crate::ui::native::tokens::space::S12)
                 .child({
-                    let bar = Scrollbar::vertical(scroll).mode(ScrollbarMode::Always);
+                    let bar = Scrollbar::vertical(scroll)
+                        .id(crate::ui::native::blocks::scrollbar_id(&id))
+                        .mode(ScrollbarMode::Always);
                     // The bar draws on the scrolled box unless told to
                     // use this strip.
                     if outset > Pixels::ZERO {

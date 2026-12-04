@@ -7,7 +7,8 @@ Worker，加上 Durable Objects、一个 D1 数据库和一个 R2 存储桶。�
 部署一次；之后 Mac 或 Windows 上的应用登录到它。
 
 第一部分带你从一台全新的 Ubuntu 机器和一个 Cloudflare 账号开始，做到应用登录上、这台电脑能给 AI 成员干活。
-第二部分给要在一台 Linux 主机上用虚拟机跑 AI 成员的团队；只用自己的电脑就够的话可以跳过。
+第二部分给要在一台 Linux 主机上用虚拟机跑 AI 成员的团队；第三部分给想在自己的高权限 Linux 主机上直接跑 AI 成员
+（不走虚拟机）的个人用户。只用自己的 Mac 或 Windows 电脑就够的话，第二、三部分都可以跳过。
 
 运行这些脚本只保证 Ubuntu（24.04 LTS）。脚本在 macOS 上也能跑，但这份指南不讲。
 
@@ -405,6 +406,64 @@ runner 身份从主机的 `gh` 读出来。提交记在 AI 成员名下；PR 正
 - **从把登录目录共享给虚拟机的旧版本升级**（家目录镜像之前）：按上一条做。另外 `daemon.toml` 的 `[vm]`
   里如果写过 `shares = [...]` 就删掉（daemon 反正会跳过这些目录）。
 
+## 第三部分　个人专用的高权限 Linux 主机（本机直跑，不走虚拟机）
+
+如果你想让 AI 成员直接跑在你自己的 Linux 电脑或专用云主机上，使用完整的本机工具链（Docker、Rust、Node.js、
+Bun、可选免密 `sudo`），不需要 Firecracker 虚拟机隔离（`runsIn: "host"`），用这一节的本机直跑方案代替第二部分。
+
+**安全边界。** 不配 `[vm]` 时，任务会以运行 daemon 的 Linux 系统用户身份直接在宿主机上执行，拥有该用户的全部权限
+（开启 `--sudo` 时包含免密 `sudo`）。请把这台主机登记为**你自己的个人电脑**，只跑你自己交代的事。如果是多人共用的团队主机，
+请用第二部分（`host-setup.sh` + Firecracker 虚拟机）。
+
+**为什么不直接用 `root`（UID 0）。** 即使在高权限模式下，也不要直接用 `root` 跑 daemon 和 CLI：Claude Code 的
+`--permission-mode bypassPermissions` 会拒绝以 UID 0 运行；同时 Linux 上的 daemon 以 `systemd --user` 用户服务常驻，
+依赖 `loginctl enable-linger`。建一个专用非 root 用户（默认 `agent`），配上 `NOPASSWD:ALL` 和 `docker` 组，既能获得完整权限，
+又同时兼容 Claude Code 与 `systemd --user`。
+
+### 安装
+
+1. **主机设置**，在 Ubuntu 24.04 LTS 主机上用 root 运行：
+
+   ```sh
+   git clone https://github.com/Joye-Co/team-chat.git /root/team-chat
+   cd /root/team-chat && git checkout v<版本号>      # 和服务器同一版本，或 main
+   bash scripts/runner/host-setup-direct.sh
+   ```
+
+   可以先加 `--dry-run` 预览将执行的操作与配置文件。常用参数：`--user <名字>`（默认 `agent`）、`--no-sudo`
+   （不写 `/etc/sudoers.d/<user>`）、`--no-docker`（不装 Docker）、`--work-root <目录>`（默认 `/srv/runner/runs`）、
+   `--daemon-version <版本>`（默认 `latest`）。
+
+   脚本会安装开发与运维依赖（`build-essential`、`pkg-config`、`cmake`、`git`、`gh`、`jq`、`ripgrep`、`sqlite3`、
+   `curl`、`ca-certificates`）、Docker（除非加了 `--no-docker`）、Node.js 24、Bun、`rustup`、`sccache`、
+   `@anthropic-ai/claude-code`、`@openai/codex`，创建非 root 用户并配置 `/etc/sudoers.d/<user>`（`NOPASSWD:ALL`，权限 `0440`，
+   经 `visudo -cf` 校验）及 `docker` 组，开启 `loginctl enable-linger <user>`，调用
+   `scripts/runner/install-daemon.sh --owner <user>` 装好 daemon，并在 `~<user>/.config/team-chat/daemon.toml`
+   生成**不含 `[vm]`** 的初始配置（`work_root` 指向 `--work-root`）。
+
+2. **在应用中登记为个人电脑。** 在应用里打开 **设置 › 电脑 › 添加电脑**，按提示把它登记成你自己的个人电脑（我的电脑），
+   把拿到的机器令牌存到主机上该用户可读的 `0600` 文件里（例如 `~agent/.config/team-chat/production/machine-token`）。
+   修改 `~agent/.config/team-chat/daemon.toml` 里的 `server_url` 和 `token_file`，保持不写 `[vm]`。
+
+3. **登录 CLI 和 GitHub**，以该用户建立完整的交互式登录会话（用 `ssh agent@<主机>`，不要用 `su`，这样 `systemd --user`
+   才找得到用户会话）：
+
+   ```sh
+   claude                         # 用订阅账号登录
+   codex login --device-auth      # 如果用 Codex
+   gh auth login                  # 本机直跑可直接让 gh 配置好 git 认证
+   ```
+
+4. **自检并启动服务**，在同一个 `agent` 登录会话里运行：
+
+   ```sh
+   ~/.local/bin/team-chat-daemon doctor            # 退出码 0：没有问题
+   ~/.local/bin/team-chat-daemon install-service   # 安装 systemd --user 服务 team-chat-daemon.service
+   systemctl --user status team-chat-daemon
+   ```
+
+   之后可以在 **设置 › 电脑** 里看到这台个人电脑在线。
+
 ## 还没有人真正走过的部分
 
 这份指南是照着脚本写的，并在没有 Cloudflare 账号的情况下做了检查。下面这些还没有在一台全新的 Ubuntu 机器和
@@ -419,3 +478,6 @@ runner 身份从主机的 `gh` 读出来。提交记在 AI 成员名下；PR 正
 - 发布版应用登录自己部署的服务器、对它点「用这台电脑」、在 Ubuntu 上运行 `scripts/release.sh --reupload`。
 - 第二部分从一台全新的主机开始：虚拟机内核、`host-setup.sh` 从发布版装的 daemon 以及它对着自建服务器的自动更新、
   CLI 登录和上面的配置。
+- 第三部分（`scripts/runner/host-setup-direct.sh`）：已通过语法检查、参数校验和 `--dry-run` 预演测试
+  （`scripts/runner/host-scripts-test.sh` 与 `scripts/test-release-scripts.sh`），还没有在一台全新的 Ubuntu 24.04 主机上
+  完整跑通。

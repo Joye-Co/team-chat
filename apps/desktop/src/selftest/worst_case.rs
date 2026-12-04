@@ -448,12 +448,17 @@ impl ChatProvider for WorstCase {
                 id: "wc-m1".into(),
                 name: "joye-macbook-pro-m4-max-16-inch-office-2026-a".into(),
                 labels: tags.iter().map(|t| t.to_string()).collect(),
+                os: Some("macos".into()),
+                is_vm: false,
+                capabilities: Vec::new(),
+                note: Some("专门跑 iOS 打包、界面回归检查与长时间编译，这里故意写得很长用来测试设置行单行截断效果和悬浮提示是否正常".into()),
                 ..base.clone()
             },
             MachineInfo {
                 id: "wc-m2".into(),
                 name: "joye-macbook-pro-m4-max-16-inch-office-2026-b".into(),
                 labels: vec!["mac".into()],
+                os: Some("macos".into()),
                 connected: false,
                 healthy: false,
                 last_heartbeat_at: Some(0),
@@ -463,6 +468,10 @@ impl ChatProvider for WorstCase {
                 id: "wc-m3".into(),
                 name: "构建服务器".into(),
                 labels: vec!["linux".into(), "gpu".into(), "home".into()],
+                os: Some("linux".into()),
+                is_vm: false,
+                capabilities: vec!["sudo".into(), "docker".into()],
+                note: Some("带独立容器环境与完整系统权限的构建服务器".into()),
                 healthy: false,
                 ..base
             },

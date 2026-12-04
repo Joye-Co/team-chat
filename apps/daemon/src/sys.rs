@@ -170,6 +170,94 @@ pub fn is_executable(path: &Path) -> bool {
     meta.is_file()
 }
 
+#[cfg(unix)]
+const CAPABILITY_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Normalizes, filters, sorts, deduplicates, and caps host capability names so every entry matches
+/// `chat_protocol::machine::is_machine_capability` (`^[a-z0-9][a-z0-9._-]{0,31}$`).
+pub fn normalize_capabilities<I, S>(raw: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut caps: Vec<String> = raw
+        .into_iter()
+        .map(|s| s.as_ref().trim().to_ascii_lowercase())
+        .filter(|s| crate::proto::is_machine_capability(s))
+        .collect();
+    caps.sort();
+    caps.dedup();
+    caps.truncate(crate::proto::MAX_MACHINE_CAPABILITIES);
+    caps
+}
+
+#[cfg(unix)]
+async fn probe_cmd_ok(program: &str, args: &[&str], timeout: std::time::Duration) -> bool {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => status.success(),
+        _ => {
+            let _ = child.start_kill();
+            false
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn docker_sock_accessible(path: &Path) -> bool {
+    tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        tokio::net::UnixStream::connect(path),
+    )
+    .await
+    .is_ok_and(|res| res.is_ok())
+}
+
+/// Probes host capabilities on Unix (`sudo`, `docker`). Returns a sorted, deduplicated list.
+pub async fn probe_host_capabilities() -> Vec<String> {
+    #[cfg(unix)]
+    {
+        let sudo_fut = probe_cmd_ok("sudo", &["-n", "true"], CAPABILITY_PROBE_TIMEOUT);
+        let docker_fut = async {
+            if crate::health::which("docker").is_none() {
+                return false;
+            }
+            docker_sock_accessible(Path::new("/var/run/docker.sock")).await
+                || probe_cmd_ok("docker", &["info"], CAPABILITY_PROBE_TIMEOUT).await
+        };
+        let (has_sudo, has_docker) = tokio::join!(sudo_fut, docker_fut);
+        let mut found = Vec::new();
+        if has_sudo {
+            found.push("sudo");
+        }
+        if has_docker {
+            found.push("docker");
+        }
+        normalize_capabilities(found)
+    }
+    #[cfg(not(unix))]
+    {
+        vec![]
+    }
+}
+
+/// Probes host capabilities when running directly on the host (`vm_enabled == false`).
+pub async fn host_capabilities(vm_enabled: bool) -> Vec<String> {
+    if vm_enabled {
+        vec![]
+    } else {
+        probe_host_capabilities().await
+    }
+}
+
 /// The effective user id of the daemon (0 on Windows, like [`owner`]: [`acl_problem`] checks
 /// the owner there).
 pub fn euid() -> u32 {
@@ -754,5 +842,57 @@ mod tests {
             Path::new(r"C:\Users\me\.local\bin"),
             Path::new(r"C:\Users\me\.local")
         ));
+    }
+
+    #[test]
+    fn host_capabilities_normalize_sort_dedup_and_filter() {
+        assert_eq!(
+            normalize_capabilities(["sudo", "docker", "sudo", "SUDO", " docker "]),
+            vec!["docker".to_string(), "sudo".to_string()]
+        );
+        assert_eq!(
+            normalize_capabilities([
+                "",
+                "bad cap",
+                "-leading-dash",
+                ".leading-dot",
+                "gpu.nvidia_0-1",
+                &"a".repeat(33),
+                &"b".repeat(32),
+            ]),
+            vec!["b".repeat(32), "gpu.nvidia_0-1".to_string()]
+        );
+        let many: Vec<String> = (0..25).map(|i| format!("cap-{i:02}")).collect();
+        let norm = normalize_capabilities(many);
+        assert_eq!(norm.len(), crate::proto::MAX_MACHINE_CAPABILITIES);
+        assert_eq!(norm[0], "cap-00");
+        assert_eq!(norm[15], "cap-15");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn capability_probe_handles_exit_status_timeout_and_unix_socket() {
+        assert!(probe_cmd_ok("true", &[], std::time::Duration::from_secs(1)).await);
+        assert!(!probe_cmd_ok("false", &[], std::time::Duration::from_secs(1)).await);
+        assert!(
+            !probe_cmd_ok(
+                "nonexistent-binary-12345",
+                &[],
+                std::time::Duration::from_secs(1)
+            )
+            .await
+        );
+        assert!(!probe_cmd_ok("sleep", &["5"], std::time::Duration::from_millis(50)).await);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("docker.sock");
+        assert!(!docker_sock_accessible(&sock).await);
+        let _listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        assert!(docker_sock_accessible(&sock).await);
+    }
+
+    #[tokio::test]
+    async fn vm_mode_reports_no_host_capabilities() {
+        assert!(host_capabilities(true).await.is_empty());
     }
 }

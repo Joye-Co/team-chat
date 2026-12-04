@@ -165,7 +165,8 @@ impl ComposerView {
             ui::native::IconSize::Small,
             window,
             cx,
-        );
+        )
+        .debug_selector(|| "composer-add".into());
         ui::native::disabled_push(b, !enabled, cx)
             .dropdown_menu(move |menu, _, _| {
                 let (a, b, s) = (view.clone(), view.clone(), view.clone());
@@ -198,6 +199,7 @@ impl ComposerView {
             window,
             cx,
         )
+        .debug_selector(|| "composer-mention".into())
         .on_click(cx.listener(|this, _, window, cx| this.insert_text("@", window, cx)));
         ui::native::disabled_push(b, !enabled, cx)
     }
@@ -224,6 +226,7 @@ impl ComposerView {
             window,
             cx,
         )
+        .debug_selector(|| "composer-send".into())
         .when(ready, |b| {
             b.on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
         });
@@ -387,7 +390,7 @@ impl ComposerView {
         }
         // Usable: 按顺序做 (design-relay §3.6): a hint muted, a refusal as an
         // error line.
-        let relay_line = self.relay_line_now();
+        let relay_line = self.cached_relay_line();
         // The draft starts an order: Send does that, it is not a note to the
         // member at work.
         let starts_order = relay_line.as_ref().is_some_and(|l| l.order);
@@ -455,13 +458,14 @@ impl ComposerView {
         // right.
         let field = div()
             .id("composer-box")
+            .debug_selector(|| "composer-box".into())
             .w_full()
             .rounded(ui::native::tokens::radius::CONTAINER)
             .bg(k.content)
             .border_1()
             .border_color(k.separator)
             .shadow(ui::native::tokens::shadow::xs())
-            .cursor_text()
+            .when(enabled, |el| el.cursor_text())
             // The whole frame is the field: a press anywhere in it (padding,
             // the lines above, the hint) puts the caret in the text.
             .on_mouse_down(
@@ -491,6 +495,7 @@ impl ComposerView {
             })
             .child(
                 div()
+                    .debug_selector(|| "composer-editor".into())
                     .w_full()
                     .px(space::S4)
                     .text_color(k.label)

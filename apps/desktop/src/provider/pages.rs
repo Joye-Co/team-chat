@@ -206,6 +206,8 @@ impl PageEventLog {
 struct DecisionsEntry {
     /// The server's list, once fetched.
     list: Option<Vec<Decision>>,
+    /// Local decisions cached for `(store_revision, list)`.
+    local: Option<(u64, Vec<Decision>)>,
     /// The newest local decision when the fetch started.
     local_key: Option<String>,
     in_flight: bool,
@@ -243,12 +245,29 @@ impl CoreProvider {
     }
 
     pub(super) fn group_decisions_inner(&self, group_id: &str) -> Vec<Decision> {
-        let local = self.local_decisions(group_id);
         let Some(a) = self.account() else {
-            return local;
+            return Vec::new();
+        };
+        let rev = a.client.store().revision();
+        let generation = a.generation;
+        let cached_local = {
+            let mut map = self
+                .shared
+                .decisions
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.of(generation)
+                .get(group_id)
+                .and_then(|e| e.local.as_ref())
+                .filter(|(r, _)| *r == rev)
+                .map(|(_, list)| list.clone())
+        };
+        let local = match cached_local {
+            Some(list) => list,
+            None => self.local_decisions(group_id),
         };
         let key = local.first().map(|d| d.id.clone());
-        let generation = self.state().generation;
         let mut map = self
             .shared
             .decisions
@@ -256,6 +275,9 @@ impl CoreProvider {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let entry = map.of(generation).entry(group_id.to_string()).or_default();
+        if entry.local.as_ref().is_none_or(|(r, _)| *r != rev) {
+            entry.local = Some((rev, local.clone()));
+        }
         // Until the saved token is read at launch there is nothing to fetch with (the cache
         // still shows); the connection change that follows draws the page again.
         if a.client.has_token()

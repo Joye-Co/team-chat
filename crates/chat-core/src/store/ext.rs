@@ -117,6 +117,17 @@ fn artifact_from_raw(raw: String) -> rusqlite::Result<Artifact> {
     serde_json::from_str(&raw).map_err(json_err)
 }
 
+/// Summary row of a topic's tail message for live bot status tracking without
+/// deserializing plain-text message JSON.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TailStatusRow {
+    pub id: String,
+    pub author_id: String,
+    pub streaming: bool,
+    pub deleted: bool,
+    pub card_raw: Option<String>,
+}
+
 impl Store {
     /// Stores 产出 from an HTTP list answer.
     pub fn store_artifacts(&self, list: &[Artifact]) -> StoreResult<()> {
@@ -159,9 +170,8 @@ impl Store {
     pub fn artifact(&self, id: &str) -> StoreResult<Option<ArtifactRow>> {
         self.with_reader(|c| {
             let Some(raw) = c
-                .query_row("SELECT raw FROM artifacts WHERE id = ?1", [id], |r| {
-                    r.get::<_, String>(0)
-                })
+                .prepare_cached("SELECT raw FROM artifacts WHERE id = ?1")?
+                .query_row([id], |r| r.get::<_, String>(0))
                 .optional()?
             else {
                 return Ok(None);
@@ -187,14 +197,12 @@ impl Store {
         version: u32,
     ) -> StoreResult<Option<ArtifactVersion>> {
         self.with_reader(|c| {
-            c.query_row(
+            c.prepare_cached(
                 "SELECT raw FROM artifact_versions WHERE artifact_id = ?1 AND version = ?2",
-                params![artifact_id, version],
-                |r| {
-                    serde_json::from_str::<ArtifactVersion>(&r.get::<_, String>(0)?)
-                        .map_err(json_err)
-                },
-            )
+            )?
+            .query_row(params![artifact_id, version], |r| {
+                serde_json::from_str::<ArtifactVersion>(&r.get::<_, String>(0)?).map_err(json_err)
+            })
             .optional()
         })
     }
@@ -219,10 +227,91 @@ impl Store {
 
     pub fn run(&self, id: &str) -> StoreResult<Option<BotRun>> {
         self.with_reader(|c| {
-            c.query_row("SELECT raw FROM runs WHERE id = ?1", [id], |r| {
-                serde_json::from_str::<BotRun>(&r.get::<_, String>(0)?).map_err(json_err)
-            })
-            .optional()
+            c.prepare_cached("SELECT raw FROM runs WHERE id = ?1")?
+                .query_row([id], |r| {
+                    serde_json::from_str::<BotRun>(&r.get::<_, String>(0)?).map_err(json_err)
+                })
+                .optional()
+        })
+    }
+
+    /// `(group_id, topic_id, bot_id, status)` of every cached bot run, newest first per topic.
+    pub fn all_runs_status(
+        &self,
+    ) -> StoreResult<Vec<(String, String, String, crate::proto::RunStatus)>> {
+        self.with_reader(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT group_id, topic_id,
+                        json_extract(raw, '$.botId'),
+                        json_extract(raw, '$.status')
+                 FROM runs
+                 ORDER BY created_at DESC, id DESC",
+            )?;
+            let mut rows = st.query([])?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                let Some(bot_id): Option<String> = r.get(2)? else {
+                    continue;
+                };
+                let Some(status_str): Option<String> = r.get(3)? else {
+                    continue;
+                };
+                if let Ok(status) = rows::enum_from(status_str) {
+                    out.push((r.get(0)?, r.get(1)?, bot_id, status));
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Newest `limit` message headers of `topic_id` (newest first) for status scanning,
+    /// fetching `raw` only when a non-deleted row contains a v1 `"card":` field.
+    pub fn tail_status_rows(
+        &self,
+        topic_id: &str,
+        limit: usize,
+    ) -> StoreResult<Vec<TailStatusRow>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        self.with_reader(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT id, author_id, streaming != 0, deleted_at IS NOT NULL,
+                        CASE WHEN deleted_at IS NULL AND instr(raw, '\"card\":') > 0
+                             THEN raw ELSE NULL END
+                 FROM messages
+                 WHERE topic_id = ?1
+                 ORDER BY created_seq DESC
+                 LIMIT ?2",
+            )?;
+            st.query_map(params![topic_id, limit as i64], |r| {
+                Ok(TailStatusRow {
+                    id: r.get(0)?,
+                    author_id: r.get(1)?,
+                    streaming: r.get(2)?,
+                    deleted: r.get(3)?,
+                    card_raw: r.get(4)?,
+                })
+            })?
+            .collect()
+        })
+    }
+
+    /// Timestamp (`created_at`) of the newest server-acked message in `topic_id`
+    /// at or before `at` (`None` = any timestamp).
+    pub fn latest_message_at_or_before(
+        &self,
+        topic_id: &str,
+        at: Option<i64>,
+    ) -> StoreResult<Option<i64>> {
+        self.with_reader(|c| {
+            c.prepare_cached(
+                "SELECT MAX(created_at)
+                 FROM messages
+                 WHERE topic_id = ?1 AND created_seq > 0
+                   AND (?2 IS NULL OR created_at <= ?2)",
+            )?
+            .query_row(params![topic_id, at], |r| r.get::<_, Option<i64>>(0))
         })
     }
 

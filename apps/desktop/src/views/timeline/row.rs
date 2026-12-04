@@ -49,23 +49,47 @@ impl TimelineView {
         // --- v11/pb-cards: a drawn row is on screen (a card's jump to its reply) ---
         crate::views::cards::v21::interact::mark_drawn(&message.id, cx);
         // --- end v11/pb-cards ---
-        let prev = ix.checked_sub(1).and_then(|i| self.messages.get(i));
+        let prev_ix = ix.checked_sub(1);
+        let prev = prev_ix.and_then(|i| self.messages.get(i));
         let start = ix == 0 && !self.has_older;
-        let new_day = model::starts_day(prev, &message) && !start;
+        let cur_day = self
+            .row_meta
+            .get(ix)
+            .map(|m| m.day)
+            .unwrap_or_else(|| model::local_day(message.created_at));
+        let new_day = !start
+            && match prev_ix {
+                None => true,
+                Some(pi) => {
+                    let prev_day = self
+                        .row_meta
+                        .get(pi)
+                        .map(|m| m.day)
+                        .unwrap_or_else(|| prev.and_then(|p| model::local_day(p.created_at)));
+                    prev_day != cur_day
+                }
+            };
         let divider = self.divider_key.as_deref() == Some(key.as_str()) && ix > 0;
         // A v2 row that replaces its message (a routing line, a decision
         // record, a result card) has its own header: it never joins a group,
         // and the next message starts a new one.
+        let cur_special = self
+            .row_meta
+            .get(ix)
+            .is_some_and(|m| m.v2_special.is_some());
+        let prev_special = prev_ix
+            .and_then(|pi| self.row_meta.get(pi))
+            .is_some_and(|m| m.v2_special.is_some());
         let grouped = !divider
             && !new_day
             && prev.is_some_and(|prev| {
                 model::continues_group(prev, &message)
-                    && !(self.v2
-                        && (self.v2_special(prev).is_some() || self.v2_special(&message).is_some()))
+                    && !(self.v2 && (prev_special || cur_special))
             });
         let last = ix + 1 == self.messages.len();
 
         let v2 = self.v2;
+        let has_day_label = v2 && (start || new_day);
         let mut item = div()
             .w_full()
             .when(!v2, |el| el.px(theme::CONTENT_GUTTER - ROW_INSET))
@@ -74,7 +98,9 @@ impl TimelineView {
             .when(last, |el| el.pb(space::S8))
             // T-01: the sticky date reads where this row and its own date
             // label paint (`TimelineView::date_label_gone`).
-            .when(v2, |el| el.relative().child(self.date_mark(&key, false)));
+            .when(has_day_label, |el| {
+                el.relative().child(self.date_mark(&key, false))
+            });
         let older_loading = ix == 0 && self.has_older && self.provider_loading;
         if ix == 0 {
             // §2.17: the thread-start block sits 24 under the header.
@@ -105,13 +131,18 @@ impl TimelineView {
             }
             if start || new_day {
                 let mark = self.date_mark(&key, true).into_any_element();
+                let label = self
+                    .row_meta
+                    .get(ix)
+                    .map(|m| m.date_label.clone())
+                    .unwrap_or_else(|| super::v2::date_label_for_day(cur_day).into());
                 // T-15: the pill stands for this label: keep its place, do
                 // not draw it.
                 let hidden = self.sticky_row.as_deref() == Some(key.as_str());
                 item = item.child(
                     div()
                         .when(hidden, |d| d.opacity(0.))
-                        .child(super::v2::date_divider_marked(message.created_at, mark, cx)),
+                        .child(super::v2::date_divider_labeled(label, mark, cx)),
                 );
             }
         } else {
@@ -142,7 +173,7 @@ impl TimelineView {
         } else {
             Some(space::S6)
         };
-        let mut message_row = self.render_message(&message, &key, grouped, window, cx);
+        let mut message_row = self.render_message(ix, &message, &key, grouped, window, cx);
         if self
             .arrived
             .get(&key)
@@ -186,43 +217,42 @@ impl TimelineView {
 
     fn render_message(
         &mut self,
+        ix: usize,
         message: &Message,
         key: &str,
         grouped: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let row_clock = self
+            .row_meta
+            .get(ix)
+            .map(|m| m.clock.clone())
+            .unwrap_or_else(|| model::clock(message.created_at).into());
         if self.v2
             && self.editing.as_ref().is_none_or(|e| e.key != key)
-            && let Some(row) = self.v2_special_row(message, key, cx)
+            && let Some(special) = self.row_meta.get(ix).and_then(|m| m.v2_special.clone())
         {
+            let row = self.v2_special_row_from(message, key, row_clock, special, cx);
             // v12/behavior: the special rows get the message menu too (§7.3).
-            let menu_message = message.clone();
+            let menu_key: SharedString = key.to_string().into();
             let view = cx.entity().downgrade();
-            let (can_edit, can_recall) = (self.can_edit(message), self.can_recall(message));
             return div()
                 .id(ElementId::Name(format!("special-{key}").into()))
                 .child(row)
                 .context_menu(move |menu, _, cx| {
-                    super::menu::build(
-                        menu,
-                        view.clone(),
-                        &menu_message,
-                        can_edit,
-                        can_recall,
-                        false,
-                        cx,
-                    )
+                    super::menu::build_for_key(menu, view.clone(), &menu_key, false, cx)
                 })
                 .into_any_element();
         }
         let v2 = self.v2;
         let colors = theme::colors(cx);
-        let author = self
-            .members
-            .iter()
-            .find(|m| m.id == message.author_id)
-            .cloned();
+        let author = self.members_by_id.get(&message.author_id).cloned();
+        let starts_rtl = self
+            .row_meta
+            .get(ix)
+            .map(|m| m.starts_rtl)
+            .unwrap_or_else(|| crate::markdown::starts_rtl(&message.body));
         let deleted = message.deleted_at.is_some();
         // A row whose 更多 menu is open keeps its hover look and toolbar.
         let hovered =
@@ -233,11 +263,19 @@ impl TimelineView {
             .filter(|e| e.key == key)
             .map(|e| e.input.clone());
 
+        let message_refs = if deleted {
+            Vec::new()
+        } else {
+            self.services.provider.message_block_refs(message)
+        };
         let ctx = extras::ExtrasContext {
             provider: &self.services.provider,
             members: &self.members,
+            members_by_id: Some(&self.members_by_id),
+            mention_targets: Some(&self.mention_targets),
             window_messages: &self.messages,
             me: self.me.as_deref(),
+            block_refs: Some(&message_refs),
         };
         let above = extras::render(extras::Placement::AboveBody, message, &ctx, window, cx);
         let v2_files = if v2 {
@@ -259,20 +297,21 @@ impl TimelineView {
         } else {
             extras::render(extras::Placement::BelowBody, message, &ctx, window, cx)
         };
-        let body_hidden = extras::hides_body(message, &ctx);
-        if !message.id.is_empty()
-            && self
+        let body_hidden = !below.is_empty() && extras::hides_body(message, &ctx);
+        if !below.is_empty() && !message.id.is_empty() {
+            if self
                 .services
                 .provider
                 .card(&message.group_id, &message.id)
                 .is_some()
-        {
-            self.card_seen = true;
-        }
-        // The card is drawn as a card (a special row such as a result
-        // record draws no actions): the pinned banner may give way to it.
-        if !message.id.is_empty() && (self.card_seen_v2(message) || self.card_seen_v1(message)) {
-            self.cards_drawn.insert(message.id.clone());
+            {
+                self.card_seen = true;
+            }
+            // The card is drawn as a card (a special row such as a result
+            // record draws no actions): the pinned banner may give way to it.
+            if self.card_seen_v2(message) || self.card_seen_v1(message) {
+                self.cards_drawn.insert(message.id.clone());
+            }
         }
 
         let steps = (!v2 && !deleted && author.as_ref().is_some_and(Member::is_bot))
@@ -280,7 +319,8 @@ impl TimelineView {
             .flatten();
 
         // inc-refs: the body without the quote lines of its references (drawn as chips).
-        let shown_body = crate::views::refs::chips::shown_body(message, &self.services.provider);
+        let shown_body =
+            crate::views::refs::chips::shown_body_with_refs(&message.body, &message_refs);
         let edited = message.edited_at.is_some() && !deleted;
         // ⌘F: the find marks of this row, and a band when the current match
         // cannot be marked in the text (code, a link, a jumbo emoji).
@@ -405,11 +445,11 @@ impl TimelineView {
                 .as_ref()
                 .map(|(_, code, _)| code.clone())
                 .unwrap_or_default();
-            let body_source = match (search_query, find_marks, folded) {
-                (Some(query), _, _) => markdown::mark_query(shown_body, &query),
-                (None, Some((marked, _, _)), _) => marked,
-                (None, None, Some(at)) => shown_body[..at].to_string(),
-                (None, None, None) => shown_body.to_string(),
+            let body_source: SharedString = match (search_query, find_marks, folded) {
+                (Some(query), _, _) => markdown::mark_query(shown_body, &query).into(),
+                (None, Some((marked, _, _)), _) => marked.into(),
+                (None, None, Some(at)) => shown_body[..at].to_string().into(),
+                (None, None, None) => shown_body.to_string().into(),
             };
             let fold_row = fold_at.map(|at| {
                 let label = match folded {
@@ -454,29 +494,31 @@ impl TimelineView {
                     })),
                 )
             });
-            let (view, inline) = markdown::message_body_found(
-                ElementId::Name(format!("body-{key}").into()),
+            let diag = markdown::DiagramContext {
+                message_id: if message.id.is_empty() {
+                    message.client_msg_id.clone()
+                } else {
+                    message.id.clone()
+                },
+                topic_id: message.topic_id.clone(),
+                streaming: message.streaming,
+                open_code: self.code_open.contains_key(key),
+            };
+            let targets = self.mention_targets.clone();
+            let (view, inline) = markdown::message_body_stateful_found(
                 body_source,
-                &markdown::mention_targets(&self.members, self.me.as_deref()),
+                &targets,
                 edited,
-                Some(&markdown::DiagramContext {
-                    message_id: if message.id.is_empty() {
-                        message.client_msg_id.clone()
-                    } else {
-                        message.id.clone()
-                    },
-                    topic_id: message.topic_id.clone(),
-                    streaming: message.streaming,
-                    open_code: self.code_open.contains_key(key),
-                }),
+                Some(&diag),
                 refs_body.as_ref(),
                 find_code,
+                |source| self.body_state_for(key, key, source, cx),
             );
             mark_inline = inline;
             // F15 dir auto: a body whose first strong letter is right to
             // left (Arabic, Hebrew) aligns to the right.
             let view = view.w_full().text_color(colors.text_1);
-            let view = if crate::markdown::starts_rtl(&message.body) {
+            let view = if starts_rtl {
                 view.text_right().into_any_element()
             } else {
                 view.into_any_element()
@@ -621,7 +663,7 @@ impl TimelineView {
             div()
                 .flex()
                 .flex_col()
-                .child(self.v2_meta_with(author.as_ref(), message.created_at, deleted, cx))
+                .child(self.v2_meta_clock(author.as_ref(), row_clock.clone(), deleted, cx))
                 .child(div().h(space::S2))
                 .into_any_element()
         });
@@ -663,7 +705,7 @@ impl TimelineView {
                             .t_meta()
                             .tnum()
                             .text_color(colors.text_3)
-                            .child(model::clock(message.created_at)),
+                            .child(row_clock.clone()),
                     )
                     .into_any_element()
             })
@@ -687,7 +729,7 @@ impl TimelineView {
                             .line_height(px(22.))
                             .tnum()
                             .text_color(colors.text_3)
-                            .child(model::clock(message.created_at)),
+                            .child(row_clock),
                     )
                 })
                 .into_any_element()
@@ -701,7 +743,7 @@ impl TimelineView {
                 .map(|a| (a.id.clone(), a.name.clone()));
             let bot_quick = author
                 .as_ref()
-                .is_some_and(|a| crate::views::settings::bot_quick::can_open(&self.services, a));
+                .is_some_and(|a| self.is_owner && a.is_bot() && !a.deactivated);
             div()
                 .id(ElementId::Name(format!("avatar-{key}").into()))
                 .w(gutter_w)
@@ -745,13 +787,13 @@ impl TimelineView {
         let reactions = (!deleted && !message.reactions.is_empty())
             .then(|| self.render_reactions(message, key, cx));
 
-        let menu_message = message.clone();
         let view = cx.entity().downgrade();
-        let can_edit = self.can_edit(message);
-        let can_recall = self.can_recall(message);
-        let hover_key: SharedString = key.to_string().into();
+        let row_key: SharedString = key.to_string().into();
+        let hover_key = row_key.clone();
+        let quote_key = row_key.clone();
+        let menu_key = row_key.clone();
         div()
-            .id(ElementId::Name(key.to_string().into()))
+            .id(ElementId::Name(row_key))
             .debug_selector(|| "message-row".into())
             .relative()
             .w_full()
@@ -789,6 +831,14 @@ impl TimelineView {
                 el.bg(band.opacity(self.highlight_alpha(key)))
             })
             .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
+                if this.is_scrolling(cx) && this.menu_open.is_none() && this.reacting.is_none() {
+                    if *hovering {
+                        this.pending_hover = Some(hover_key.to_string());
+                    } else if this.pending_hover.as_deref() == Some(hover_key.as_ref()) {
+                        this.pending_hover = None;
+                    }
+                    return;
+                }
                 let key = hover_key.to_string();
                 if *hovering {
                     if this.hovered.as_deref() != Some(key.as_str()) {
@@ -813,13 +863,12 @@ impl TimelineView {
                     .when(
                         !deleted && editing_is_none(self, key) && !message.id.is_empty(),
                         |el| {
-                            let m = message.clone();
                             el.capture_any_mouse_down(cx.listener(
                                 move |this, event: &gpui::MouseDownEvent, _, cx| {
                                     if event.button == gpui::MouseButton::Left
                                         && event.click_count == 2
                                     {
-                                        this.quote(&m, cx);
+                                        this.quote_by_key(&quote_key, cx);
                                     }
                                 },
                             ))
@@ -845,15 +894,7 @@ impl TimelineView {
             )
             .children(toolbar)
             .context_menu(move |menu, _, cx| {
-                super::menu::build(
-                    menu,
-                    view.clone(),
-                    &menu_message,
-                    can_edit,
-                    can_recall,
-                    false,
-                    cx,
-                )
+                super::menu::build_for_key(menu, view.clone(), &menu_key, false, cx)
             })
             .into_any_element()
     }
@@ -896,7 +937,7 @@ impl TimelineView {
             .when(sent, |el| {
                 let me = self.me.clone().unwrap_or_default();
                 el.children(
-                    ui::emoji::ranked()
+                    ui::emoji::ranked_array()
                         .into_iter()
                         .take(ui::emoji::QUICK_COUNT)
                         .enumerate()
@@ -972,9 +1013,8 @@ impl TimelineView {
     fn render_reactions(&self, message: &Message, key: &str, cx: &mut Context<Self>) -> AnyElement {
         let me = self.me.clone().unwrap_or_default();
         let name = |id: &str| {
-            self.members
-                .iter()
-                .find(|m| m.id == id)
+            self.members_by_id
+                .get(id)
                 .map(|m| m.name.clone())
                 .unwrap_or_default()
         };
@@ -1116,21 +1156,28 @@ impl TimelineView {
                         .ok();
                 })
                 // The ones I use most come first.
-                .children(ui::emoji::ranked().into_iter().enumerate().map(|(i, e)| {
-                    let view = view.clone();
-                    let m = m.clone();
-                    let on = !m
-                        .reactions
-                        .iter()
-                        .any(|r| r.emoji == e && r.member_ids.contains(&me));
-                    ui::emoji::picker_cell(("react-emoji", i), e, cx).on_click(move |_, _, cx| {
-                        view.update(cx, |this, cx| {
-                            this.reacting = None;
-                            this.react(&m, e, on, cx);
-                        })
-                        .ok();
-                    })
-                }))
+                .children(
+                    ui::emoji::ranked_array()
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, e)| {
+                            let view = view.clone();
+                            let m = m.clone();
+                            let on = !m
+                                .reactions
+                                .iter()
+                                .any(|r| r.emoji == e && r.member_ids.contains(&me));
+                            ui::emoji::picker_cell(("react-emoji", i), e, cx).on_click(
+                                move |_, _, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.reacting = None;
+                                        this.react(&m, e, on, cx);
+                                    })
+                                    .ok();
+                                },
+                            )
+                        }),
+                )
         });
         if from_pill {
             return popover.into_any_element();
@@ -1280,17 +1327,22 @@ impl TimelineView {
         use crate::ui::native::{NativeType as _, native_colors};
         let n = native_colors(cx);
         let starter = self
-            .members
-            .iter()
-            .find(|m| m.id == topic.created_by)
+            .members_by_id
+            .get(&topic.created_by)
             .map(|m| m.name.clone())
             .unwrap_or_default();
         let group = self
-            .services
-            .provider
-            .groups()
-            .into_iter()
-            .find(|g| g.id == topic.group_id);
+            .open_group
+            .as_ref()
+            .filter(|g| g.id == topic.group_id)
+            .cloned()
+            .or_else(|| {
+                self.services
+                    .provider
+                    .groups()
+                    .into_iter()
+                    .find(|g| g.id == topic.group_id)
+            });
         let chat = crate::data::is_main_topic(&topic.id);
         let who = match &group {
             // The 群聊 has no starter: it says what it is for.
@@ -1331,7 +1383,7 @@ impl TimelineView {
         let peer = group
             .as_ref()
             .and_then(|g| g.dm_peer.as_deref())
-            .and_then(|id| self.members.iter().find(|m| m.id == id).cloned());
+            .and_then(|id| self.members_by_id.get(id).cloned());
         let media: AnyElement = match &peer {
             Some(m) => ui::MemberAvatar::new(Some(m), crate::ui::native::tokens::avatar::LG)
                 .into_any_element(),
@@ -1485,9 +1537,8 @@ impl TimelineView {
     fn render_start(&self, topic: &Topic, cx: &mut Context<Self>) -> AnyElement {
         let colors = theme::colors(cx);
         let name = |id: &str| {
-            self.members
-                .iter()
-                .find(|m| m.id == id)
+            self.members_by_id
+                .get(id)
                 .map(|m| m.name.clone())
                 .unwrap_or_default()
         };
@@ -1508,7 +1559,7 @@ impl TimelineView {
             None => String::new(),
         };
         let lead_id = topic.owner_id.as_deref().unwrap_or(&topic.created_by);
-        let lead = self.members.iter().find(|m| m.id == lead_id);
+        let lead = self.members_by_id.get(lead_id);
         let (title, untitled) = crate::views::sidebar::topic_display_title(&topic.title);
         // How far the top of row 0 is scrolled out of view: each part of
         // the block fades as it reaches the top edge, so no half-cut title
@@ -1679,6 +1730,9 @@ impl TimelineView {
     }
 
     pub fn preview_hover(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.scrolling_until = None;
+        self.pending_hover = None;
+        self.scroll_hover_task = None;
         self.hovered = self.messages.get(ix).map(|m| model::key(m).to_string());
         cx.notify();
     }

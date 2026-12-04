@@ -24,7 +24,7 @@ mod notifications;
 pub mod prefs;
 pub mod selftest;
 mod shortcuts;
-pub use shortcuts::apply_saved as apply_saved_shortcuts;
+pub use shortcuts::{apply_saved as apply_saved_shortcuts, bump_keymap_gen};
 pub(crate) mod widgets;
 pub(crate) mod window_fit;
 
@@ -129,6 +129,34 @@ impl Page {
             Page::Machines => "machines",
             Page::Appearance => "appearance",
             Page::Shortcuts => "shortcuts",
+        }
+    }
+
+    fn tab_id(self) -> &'static str {
+        match self {
+            Page::General => "settings-page-general",
+            Page::Account => "settings-page-account",
+            Page::Notifications => "settings-page-notifications",
+            Page::Members => "settings-page-members",
+            Page::Memory => "settings-page-memory",
+            Page::Mine => "settings-page-mine",
+            Page::Machines => "settings-page-machines",
+            Page::Appearance => "settings-page-appearance",
+            Page::Shortcuts => "settings-page-shortcuts",
+        }
+    }
+
+    fn pane_id(self) -> &'static str {
+        match self {
+            Page::General => "settings-pane-general",
+            Page::Account => "settings-pane-account",
+            Page::Notifications => "settings-pane-notifications",
+            Page::Members => "settings-pane-members",
+            Page::Memory => "settings-pane-memory",
+            Page::Mine => "settings-pane-mine",
+            Page::Machines => "settings-pane-machines",
+            Page::Appearance => "settings-pane-appearance",
+            Page::Shortcuts => "settings-pane-shortcuts",
         }
     }
 
@@ -299,18 +327,31 @@ pub const WINDOW_WIDTH: gpui::Pixels = px(640.);
 pub const MIN_HEIGHT: gpui::Pixels = px(240.);
 pub const MAX_HEIGHT: gpui::Pixels = px(760.);
 
+fn mine_tab_title(services: &Services) -> &'static str {
+    let p = &services.provider;
+    if p.connection() != crate::data::ConnectionState::Connecting
+        && crate::views::memory::model::single_user(&p.members())
+    {
+        crate::copy::memory::MINE_TITLE
+    } else {
+        crate::copy::memory::PERSON_TITLE
+    }
+}
+
 pub struct SettingsView {
+    services: Services,
     page: Page,
-    general: Entity<GeneralPage>,
-    account: Entity<AccountPage>,
-    notifications: Entity<NotificationsPage>,
-    members: Entity<MembersPage>,
-    memory: Entity<crate::views::memory::MemoryBoard>,
+    mine_title: &'static str,
+    general: Option<Entity<GeneralPage>>,
+    account: Option<Entity<AccountPage>>,
+    notifications: Option<Entity<NotificationsPage>>,
+    members: Option<Entity<MembersPage>>,
+    memory: Option<Entity<crate::views::memory::MemoryBoard>>,
     /// 我的偏好, or 我的约定 when one person uses the server.
-    mine: Entity<crate::views::memory::MemoryBoard>,
-    machines: Entity<MachinesPage>,
-    appearance: Entity<AppearancePage>,
-    shortcuts: Entity<ShortcutsPage>,
+    mine: Option<Entity<crate::views::memory::MemoryBoard>>,
+    machines: Option<Entity<MachinesPage>>,
+    appearance: Option<Entity<AppearancePage>>,
+    shortcuts: Option<Entity<ShortcutsPage>>,
     /// The pane scroll, so a scene can show the end of a long pane.
     scroll: gpui::ScrollHandle,
     /// The pane's own height, measured as it is laid out.
@@ -322,6 +363,8 @@ pub struct SettingsView {
     /// The pane whose name the window title shows, so the title is set when
     /// the pane changes, not on every frame.
     titled: Option<&'static str>,
+    /// Set by [`Self::select`] so the next frame refreshes the newly selected pane.
+    pending_refresh: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -336,54 +379,47 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let general = cx.new(|cx| GeneralPage::new(services.clone(), window, cx));
-        let account = cx.new(|cx| AccountPage::new(services.clone(), window, cx));
-        let notifications = cx.new(|cx| NotificationsPage::new(services.clone(), window, cx));
-        let members = cx.new(|cx| MembersPage::new(services.clone(), window, cx));
-        let memory = cx.new(|cx| {
-            crate::views::memory::MemoryBoard::new(
-                services.clone(),
-                crate::data::memory::MemoryScope::Team,
-                crate::views::memory::Host::Settings,
-                String::new(),
-                cx,
-            )
-        });
-        // The board follows the signed-in person itself: this window outlives an account
-        // change, and before sign-in it reads nothing.
-        let mine = cx.new(|cx| {
-            crate::views::memory::MemoryBoard::new(
-                services.clone(),
-                crate::data::memory::MemoryScope::Person(services.me().unwrap_or_default()),
-                crate::views::memory::Host::Settings,
-                String::new(),
-                cx,
-            )
-        });
-        // Its name (我的偏好 or 我的约定) is the tab's and the window's.
-        let mine_changed = cx.observe(&mine, |_, _, cx| cx.notify());
-        let machines = cx.new(|cx| MachinesPage::new(services.clone(), window, cx));
-        let appearance = cx.new(|cx| AppearancePage::new(services.clone(), window, cx));
-        let shortcuts = cx.new(|cx| ShortcutsPage::new(window, cx));
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        let hub_sub = cx.subscribe(
+            &services.hub,
+            |this, _, changes: &crate::app::Changes, cx| {
+                if changes.any(|c| {
+                    matches!(
+                        c,
+                        crate::data::Change::Members
+                            | crate::data::Change::Session
+                            | crate::data::Change::Connection
+                    )
+                }) {
+                    let next = mine_tab_title(&this.services);
+                    if next != this.mine_title {
+                        this.mine_title = next;
+                        cx.notify();
+                    }
+                }
+            },
+        );
         let mut this = Self {
+            mine_title: mine_tab_title(&services),
+            services,
             page,
-            general,
-            account,
-            notifications,
-            members,
-            memory,
-            mine,
-            machines,
-            appearance,
-            shortcuts,
+            general: None,
+            account: None,
+            notifications: None,
+            members: None,
+            memory: None,
+            mine: None,
+            machines: None,
+            appearance: None,
+            shortcuts: None,
             scroll: gpui::ScrollHandle::new(),
             fit: Rc::new(window_fit::Fit::default()),
             focus,
             titled: None,
+            pending_refresh: false,
             _subscriptions: vec![
-                mine_changed,
+                hub_sub,
                 theme::follow_system(window, cx),
                 // Back in front: the login item may have changed in 系统设置.
                 cx.observe_window_activation(window, |this, window, cx| {
@@ -401,43 +437,175 @@ impl SettingsView {
         this
     }
 
+    /// Lazily constructs `page` on first visit; returns `true` when just created.
+    fn ensure_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let services = &self.services;
+        match page {
+            Page::General => {
+                if self.general.is_none() {
+                    self.general =
+                        Some(cx.new(|cx| GeneralPage::new(services.clone(), window, cx)));
+                    return true;
+                }
+            }
+            Page::Account => {
+                if self.account.is_none() {
+                    self.account =
+                        Some(cx.new(|cx| AccountPage::new(services.clone(), window, cx)));
+                    return true;
+                }
+            }
+            Page::Notifications => {
+                if self.notifications.is_none() {
+                    self.notifications =
+                        Some(cx.new(|cx| NotificationsPage::new(services.clone(), window, cx)));
+                    return true;
+                }
+            }
+            Page::Members => {
+                if self.members.is_none() {
+                    self.members =
+                        Some(cx.new(|cx| MembersPage::new(services.clone(), window, cx)));
+                    return true;
+                }
+            }
+            Page::Memory => {
+                if self.memory.is_none() {
+                    self.memory = Some(cx.new(|cx| {
+                        crate::views::memory::MemoryBoard::new(
+                            services.clone(),
+                            crate::data::memory::MemoryScope::Team,
+                            crate::views::memory::Host::Settings,
+                            String::new(),
+                            cx,
+                        )
+                    }));
+                    return true;
+                }
+            }
+            Page::Mine => {
+                if self.mine.is_none() {
+                    let mine = cx.new(|cx| {
+                        crate::views::memory::MemoryBoard::new(
+                            services.clone(),
+                            crate::data::memory::MemoryScope::Person(
+                                services.me().unwrap_or_default(),
+                            ),
+                            crate::views::memory::Host::Settings,
+                            String::new(),
+                            cx,
+                        )
+                    });
+                    self._subscriptions
+                        .push(cx.observe(&mine, |_, _, cx| cx.notify()));
+                    self.mine = Some(mine);
+                    return true;
+                }
+            }
+            Page::Machines => {
+                if self.machines.is_none() {
+                    self.machines =
+                        Some(cx.new(|cx| MachinesPage::new(services.clone(), window, cx)));
+                    return true;
+                }
+            }
+            Page::Appearance => {
+                if self.appearance.is_none() {
+                    self.appearance =
+                        Some(cx.new(|cx| AppearancePage::new(services.clone(), window, cx)));
+                    return true;
+                }
+            }
+            Page::Shortcuts => {
+                if self.shortcuts.is_none() {
+                    self.shortcuts = Some(cx.new(|cx| ShortcutsPage::new(window, cx)));
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub fn page(&self) -> Page {
         self.page
+    }
+
+    fn refresh_page(
+        &mut self,
+        page: Page,
+        created: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match page {
+            Page::General => {
+                login_item::refresh();
+            }
+            Page::Machines => {
+                if let Some(m) = &self.machines {
+                    m.update(cx, |m, cx| m.refresh(cx));
+                }
+            }
+            Page::Account => {
+                if let Some(a) = &self.account {
+                    a.update(cx, |a, cx| {
+                        a.refresh_devices(cx);
+                        a.refresh_email(cx);
+                    });
+                }
+            }
+            Page::Notifications => {
+                if let Some(n) = &self.notifications {
+                    n.update(cx, |n, cx| n.refresh(cx));
+                }
+            }
+            Page::Members => {
+                if let Some(m) = &self.members {
+                    m.update(cx, |m, cx| m.refresh_rules(window, cx));
+                }
+            }
+            Page::Memory if !created => {
+                if let Some(m) = &self.memory {
+                    m.update(cx, |m, cx| m.load(cx));
+                }
+            }
+            Page::Mine if !created => {
+                if let Some(m) = &self.mine {
+                    m.update(cx, |m, cx| m.load(cx));
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Shows `page`: the window title becomes its name and it is the pane
     /// the window opens on next time.
     pub fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        if self.titled.is_some() && page == self.page && !self.pending_refresh {
+            return;
+        }
         if page != self.page {
             self.scroll.set_offset(gpui::point(px(0.), px(0.)));
         }
         self.page = page;
+        self.pending_refresh = false;
+        let created = self.ensure_page(page, window, cx);
         let title = self.title_of(page, cx);
         window.set_window_title(title);
         self.titled = Some(title);
         prefs::update(|p| p.last_pane = Some(page.slug().to_string()));
-        match page {
-            Page::General => {
-                login_item::refresh();
-            }
-            Page::Machines => self.machines.update(cx, |m, cx| m.refresh(cx)),
-            Page::Account => self.account.update(cx, |a, cx| {
-                a.refresh_devices(cx);
-                a.refresh_email(cx);
-            }),
-            Page::Notifications => self.notifications.update(cx, |n, cx| n.refresh(cx)),
-            Page::Members => self.members.update(cx, |m, cx| m.refresh_rules(window, cx)),
-            Page::Memory => self.memory.update(cx, |m, cx| m.load(cx)),
-            Page::Mine => self.mine.update(cx, |m, cx| m.load(cx)),
-            _ => {}
-        }
+        self.refresh_page(page, created, window, cx);
         cx.notify();
     }
 
     /// [`Self::show`] for callers without the window (the self-test walks
-    /// every pane): the title follows on the next frame.
+    /// every pane): the title and initial refresh follow on the next frame.
     pub fn select(&mut self, page: Page, cx: &mut Context<Self>) {
+        if page != self.page {
+            self.scroll.set_offset(gpui::point(px(0.), px(0.)));
+        }
         self.page = page;
+        self.pending_refresh = true;
         cx.notify();
     }
 
@@ -456,55 +624,68 @@ impl SettingsView {
         self.scroll.clone()
     }
 
-    pub fn general(&self) -> &Entity<GeneralPage> {
-        &self.general
+    pub fn general(&self) -> Option<&Entity<GeneralPage>> {
+        self.general.as_ref()
     }
 
-    pub fn account(&self) -> &Entity<AccountPage> {
-        &self.account
+    pub fn account(&self) -> Option<&Entity<AccountPage>> {
+        self.account.as_ref()
     }
 
-    pub fn notifications(&self) -> &Entity<NotificationsPage> {
-        &self.notifications
+    pub fn notifications(&self) -> Option<&Entity<NotificationsPage>> {
+        self.notifications.as_ref()
     }
 
-    pub fn members(&self) -> &Entity<MembersPage> {
-        &self.members
+    pub fn members(&self) -> Option<&Entity<MembersPage>> {
+        self.members.as_ref()
     }
 
-    pub fn memory(&self) -> &Entity<crate::views::memory::MemoryBoard> {
-        &self.memory
+    pub fn memory(&self) -> Option<&Entity<crate::views::memory::MemoryBoard>> {
+        self.memory.as_ref()
     }
 
     /// 我的偏好 (我的约定 when one person uses the server).
-    pub fn mine(&self) -> &Entity<crate::views::memory::MemoryBoard> {
-        &self.mine
+    pub fn mine(&self) -> Option<&Entity<crate::views::memory::MemoryBoard>> {
+        self.mine.as_ref()
     }
 
-    pub fn machines(&self) -> &Entity<MachinesPage> {
-        &self.machines
+    pub fn machines(&self) -> Option<&Entity<MachinesPage>> {
+        self.machines.as_ref()
     }
 
     /// The name of `page` as the tab and the window title say it.
     fn title_of(&self, page: Page, cx: &App) -> &'static str {
         match page {
-            Page::Mine => self.mine.read(cx).title(),
+            Page::Mine => match &self.mine {
+                Some(mine) => mine.read(cx).title(),
+                None => self.mine_title,
+            },
             _ => page.title(),
         }
     }
 
     fn render_page(&self) -> gpui::AnyElement {
-        match self.page {
-            Page::General => self.general.clone().into_any_element(),
-            Page::Account => self.account.clone().into_any_element(),
-            Page::Notifications => self.notifications.clone().into_any_element(),
-            Page::Members => self.members.clone().into_any_element(),
-            Page::Memory => self.memory.clone().into_any_element(),
-            Page::Mine => self.mine.clone().into_any_element(),
-            Page::Machines => self.machines.clone().into_any_element(),
-            Page::Appearance => self.appearance.clone().into_any_element(),
-            Page::Shortcuts => self.shortcuts.clone().into_any_element(),
-        }
+        let page = match self.page {
+            Page::General => self.general.as_ref().map(|p| p.clone().into_any_element()),
+            Page::Account => self.account.as_ref().map(|p| p.clone().into_any_element()),
+            Page::Notifications => self
+                .notifications
+                .as_ref()
+                .map(|p| p.clone().into_any_element()),
+            Page::Members => self.members.as_ref().map(|p| p.clone().into_any_element()),
+            Page::Memory => self.memory.as_ref().map(|p| p.clone().into_any_element()),
+            Page::Mine => self.mine.as_ref().map(|p| p.clone().into_any_element()),
+            Page::Machines => self.machines.as_ref().map(|p| p.clone().into_any_element()),
+            Page::Appearance => self
+                .appearance
+                .as_ref()
+                .map(|p| p.clone().into_any_element()),
+            Page::Shortcuts => self
+                .shortcuts
+                .as_ref()
+                .map(|p| p.clone().into_any_element()),
+        };
+        page.unwrap_or_else(|| div().into_any_element())
     }
 
     /// One toolbar tab (§8): a gpui-component button with the 18 pt symbol
@@ -512,7 +693,7 @@ impl SettingsView {
     /// `accent_text` ink. No hover fill; pressed darkens.
     fn tab(&self, page: Page, window: &Window, cx: &mut Context<Self>) -> Button {
         crate::ui::native::toolbar_tab(
-            gpui::SharedString::from(format!("settings-page-{}", page.slug())),
+            gpui::SharedString::from(page.tab_id()),
             page.symbol(),
             self.title_of(page, cx),
             page == self.page,
@@ -538,6 +719,10 @@ impl Render for SettingsView {
 impl SettingsView {
     /// The window's content, under the caption strip off the Mac.
     fn window_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let created = self.ensure_page(self.page, window, cx);
+        if std::mem::take(&mut self.pending_refresh) || created {
+            self.refresh_page(self.page, created, window, cx);
+        }
         let k = native_colors(cx);
         let active = emphasized(window);
         // The self-test walks the panes without the window: keep the title.
@@ -653,9 +838,7 @@ impl SettingsView {
                                     // window's height already moves, and a second
                                     // motion under it read as a jitter.
                                     .child(crate::ui::motion::fade_in(
-                                        gpui::ElementId::Name(
-                                            format!("settings-pane-{}", self.page.slug()).into(),
-                                        ),
+                                        gpui::ElementId::Name(self.page.pane_id().into()),
                                         crate::theme::motion::NORMAL,
                                         div().relative().w_full().child(self.render_page()),
                                         cx,
@@ -911,5 +1094,81 @@ mod tests {
         cx.simulate_keystrokes("shift-tab");
         let back = cx.update(|window, cx| window.focused(cx));
         assert_eq!(back, first, "⇧Tab goes back");
+    }
+
+    #[gpui::test]
+    fn lazy_settings_panes_build_only_the_shown_tab_and_walk_all_panes(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::app::bind_view_keys(cx);
+            super::prefs::stop_saving();
+        });
+        let provider: Arc<dyn crate::data::ChatProvider> = crate::fake::FakeProvider::new();
+        let keep = Rc::new(std::cell::RefCell::new(None));
+        let slot = keep.clone();
+        let window = cx
+            .update(|cx| {
+                let services = Services::new(provider, cx);
+                cx.open_window(Default::default(), move |window, cx| {
+                    let view =
+                        cx.new(|cx| SettingsView::new_at(services, Page::General, window, cx));
+                    *slot.borrow_mut() = Some(view.clone());
+                    cx.new(|cx| gpui_base::Root::new(view, window, cx))
+                })
+            })
+            .expect("the window opens");
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        let view = keep.borrow().clone().expect("the settings view");
+        view.read_with(cx, |v, app| {
+            assert!(v.general.is_some(), "active pane built");
+            assert!(
+                v.general().is_some_and(|g| !g.read(app).has_ai_panels()),
+                "GeneralPage skips building AI panels unless ai_here is requested"
+            );
+            assert!(
+                v.account.is_none()
+                    && v.notifications.is_none()
+                    && v.members.is_none()
+                    && v.memory.is_none()
+                    && v.mine.is_none()
+                    && v.machines.is_none()
+                    && v.appearance.is_none()
+                    && v.shortcuts.is_none(),
+                "inactive panes stay unbuilt until visited"
+            );
+            assert_eq!(
+                v.title_of(Page::Mine, app),
+                crate::copy::memory::PERSON_TITLE
+            );
+        });
+        // Walking every pane via `select` builds each on render without panicking.
+        for page in Page::ALL {
+            cx.update(|_, cx| view.update(cx, |v, cx| v.select(page, cx)));
+            cx.run_until_parked();
+        }
+        view.read_with(cx, |v, app| {
+            assert!(
+                v.general.is_some()
+                    && v.account.is_some()
+                    && v.notifications.is_some()
+                    && v.members.is_some()
+                    && v.memory.is_some()
+                    && v.mine.is_some()
+                    && v.machines.is_some()
+                    && v.appearance.is_some()
+                    && v.shortcuts.is_some(),
+                "every visited pane is now built"
+            );
+            assert!(
+                v.notifications()
+                    .is_some_and(|n| n.read(app).preferences().is_some()),
+                "`select` refreshes lazy NotificationsPage on first render"
+            );
+            assert!(
+                v.members().is_some_and(|m| m.read(app).rules().is_some()),
+                "`select` refreshes lazy MembersPage rules on first render"
+            );
+        });
     }
 }

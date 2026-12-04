@@ -13,17 +13,63 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::process::Child;
 
+const SBIN_DIRS: &[&str] = &["/usr/local/sbin", "/usr/sbin", "/sbin"];
+
+fn norm_path_entry(entry: &str) -> &str {
+    if entry == "/" {
+        entry
+    } else {
+        entry.trim_end_matches('/')
+    }
+}
+
+/// Ensures `PATH` includes `/usr/local/sbin:/usr/sbin:/sbin` (appended if missing, deduplicated)
+/// so non-root users with `sudo` can find system administration binaries.
+pub fn with_sbin_path(path: Option<&str>) -> String {
+    let mut entries: Vec<String> = Vec::new();
+    if let Some(p) = path {
+        for part in p.split(':').filter(|s| !s.is_empty()) {
+            let key = norm_path_entry(part);
+            if !entries.iter().any(|e| norm_path_entry(e) == key) {
+                entries.push(part.to_string());
+            }
+        }
+    }
+    for &dir in SBIN_DIRS {
+        if !entries.iter().any(|e| norm_path_entry(e) == dir) {
+            entries.push(dir.to_string());
+        }
+    }
+    entries.join(":")
+}
+
+fn spawn_env(spec_env: &[(String, String)]) -> Vec<(String, String)> {
+    let current_path = spec_env
+        .iter()
+        .rfind(|(k, _)| k == "PATH")
+        .map(|(_, v)| v.as_str());
+    let augmented_path = with_sbin_path(current_path);
+    let mut env: Vec<(String, String)> = spec_env
+        .iter()
+        .filter(|(k, _)| k != "PATH")
+        .cloned()
+        .collect();
+    env.push(("PATH".into(), augmented_path));
+    env
+}
+
 #[derive(Debug)]
 pub struct Local;
 
 impl Executor for Local {
     fn spawn(&self, spec: &RunSpec, program: &str, args: &[String]) -> std::io::Result<Spawned> {
         let stderr = std::fs::File::create(spec.run_dir.join("stderr.log"))?;
+        let env = spawn_env(&spec.env);
         let mut cmd = tokio::process::Command::new(program);
         cmd.args(args)
             .current_dir(&spec.cwd)
             .env_clear()
-            .envs(spec.env.iter().map(|(k, v)| (k, v)))
+            .envs(env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::from(stderr))
@@ -282,5 +328,53 @@ impl Process for LocalProcess {
         let tools = self.tool_targets();
         proctree::signal(&tools, libc::SIGKILL);
         self.signal(libc::SIGKILL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn with_sbin_path_appends_missing_sbin_dirs_and_deduplicates() {
+        assert_eq!(with_sbin_path(None), "/usr/local/sbin:/usr/sbin:/sbin");
+        assert_eq!(with_sbin_path(Some("")), "/usr/local/sbin:/usr/sbin:/sbin");
+        assert_eq!(
+            with_sbin_path(Some("/runs/r1/bin:/usr/bin:/bin")),
+            "/runs/r1/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"
+        );
+        assert_eq!(
+            with_sbin_path(Some("/runs/r1/bin:/usr/sbin:/usr/bin:/usr/sbin:/sbin/")),
+            "/runs/r1/bin:/usr/sbin:/usr/bin:/sbin/:/usr/local/sbin"
+        );
+    }
+
+    #[test]
+    fn spawn_env_augments_path_and_preserves_other_vars() {
+        let env = vec![
+            ("HOME".to_string(), "/home/runner".to_string()),
+            ("PATH".to_string(), "/runs/r1/bin:/usr/bin".to_string()),
+            ("CHAT_RUN_ID".to_string(), "r1".to_string()),
+        ];
+        let out = spawn_env(&env);
+        assert!(out.contains(&("HOME".to_string(), "/home/runner".to_string())));
+        assert!(out.contains(&("CHAT_RUN_ID".to_string(), "r1".to_string())));
+        let paths: Vec<&str> = out
+            .iter()
+            .filter(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec!["/runs/r1/bin:/usr/bin:/usr/local/sbin:/usr/sbin:/sbin"]
+        );
+
+        let no_path = vec![("HOME".to_string(), "/home/runner".to_string())];
+        let out_no_path = spawn_env(&no_path);
+        assert!(
+            out_no_path
+                .iter()
+                .any(|(k, v)| k == "PATH" && v == "/usr/local/sbin:/usr/sbin:/sbin")
+        );
     }
 }
