@@ -204,7 +204,7 @@ impl WorkerModelsPanel {
         cx: &mut Context<Self>,
     ) -> Vec<FormRow> {
         let busy = self.action == ModelsAction::Saving;
-        let (models, efforts) = cli_choices(&l.machines, runtime, None);
+        let (models, efforts) = cli_choices(&l.machines, runtime, &[]);
         // "Claude Code", "Codex", else the name it was configured with.
         let name = l
             .machines

@@ -67,12 +67,12 @@ pub struct Team {
     pub role_retry: Option<(String, TeamRole)>,
     /// The 停用 (`true`) or 重新启用 that failed and for whom, for its alert's 重试.
     pub action_retry: Option<(String, bool)>,
-    search: Entity<InputState>,
+    search: Option<Entity<InputState>>,
 }
 
-impl Team {
-    pub fn new(window: &mut Window, cx: &mut Context<AdminView>) -> Team {
-        Team {
+impl Default for Team {
+    fn default() -> Self {
+        Self {
             roster: None,
             week: None,
             ai_configured: None,
@@ -84,8 +84,33 @@ impl Team {
             action_error: None,
             role_retry: None,
             action_retry: None,
-            search: cx.new(|cx| InputState::new(window, cx).placeholder(m::TEAM_SEARCH)),
+            search: None,
         }
+    }
+}
+
+impl Team {
+    pub(super) fn ensure_search(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<AdminView>,
+    ) -> Option<gpui::Subscription> {
+        if self.search.is_some() {
+            return None;
+        }
+        let s = cx.new(|cx| InputState::new(window, cx).placeholder(m::TEAM_SEARCH));
+        let sub = cx.subscribe(&s, |_, _, e: &gpui_component::input::InputEvent, cx| {
+            if matches!(e, gpui_component::input::InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        self.search = Some(s);
+        Some(sub)
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_input(&self) -> bool {
+        self.search.is_some()
     }
 }
 
@@ -105,12 +130,7 @@ pub struct Row {
 
 /// The rows in sort order; ties keep the name order.
 pub fn sort_rows(mut rows: Vec<Row>, key: TeamSortKey, desc: bool) -> Vec<Row> {
-    rows.sort_by(|a, b| {
-        a.member
-            .name
-            .to_lowercase()
-            .cmp(&b.member.name.to_lowercase())
-    });
+    rows.sort_by_cached_key(|r| r.member.name.to_lowercase());
     let level = |r: &Row| match r.role {
         TeamRole::Owner => 2.,
         TeamRole::Admin => 1.,
@@ -195,10 +215,14 @@ impl AdminView {
 
     fn team_rows(&self, cx: &Context<Self>) -> Vec<Row> {
         let week = self.team.week.as_ref();
-        let query = self.team.search.read(cx).value().trim().to_lowercase();
-        let all = self.services.provider.members();
-        all.clone()
-            .into_iter()
+        let query = self
+            .team
+            .search
+            .as_ref()
+            .map(|s| s.read(cx).value().trim().to_lowercase())
+            .unwrap_or_default();
+        let all = &self.sidebar_snap.members;
+        all.iter()
             // A deleted AI member is gone from the team, also from 已停用.
             .filter(|x| x.is_listed())
             .filter(|x| match self.team.tab {
@@ -215,6 +239,7 @@ impl AdminView {
                         .as_deref()
                         .is_some_and(|r| r.to_lowercase().contains(&query))
             })
+            .cloned()
             .map(|x| {
                 let id = x.id.to_string();
                 let bot = x.kind == MemberKind::Bot;
@@ -238,7 +263,7 @@ impl AdminView {
                 };
                 Row {
                     ai_state: bot.then(|| self.ai_state(&id)),
-                    role: TeamRole::of(&x, &all),
+                    role: TeamRole::of(&x, all),
                     member: x,
                     topics,
                     spend,
@@ -282,13 +307,7 @@ impl AdminView {
     }
 
     pub(super) fn team_subtitle(&self) -> String {
-        let n = self
-            .services
-            .provider
-            .members()
-            .iter()
-            .filter(|x| !x.deactivated)
-            .count();
+        let n = self.sidebar_snap.active_members as usize;
         match self
             .team
             .roster
@@ -326,7 +345,7 @@ impl AdminView {
     }
 
     pub(super) fn team_page(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let members = self.services.provider.members();
+        let members = &self.sidebar_snap.members;
         let count = |f: &dyn Fn(&Member) -> bool| {
             members.iter().filter(|x| x.is_listed() && f(x)).count() as u32
         };
@@ -456,9 +475,11 @@ impl AdminView {
                     .gap(space::S12)
                     .child(seg)
                     .child(div().flex_1())
-                    .child(
-                        SearchField::new("team-search", &self.team.search)
-                            .width(t::MEMBER_INSPECTOR),
+                    .children(
+                        self.team
+                            .search
+                            .as_ref()
+                            .map(|s| SearchField::new("team-search", s).width(t::MEMBER_INSPECTOR)),
                     ),
             )
             .child(
@@ -482,7 +503,7 @@ impl AdminView {
         let (key, desc) = self.team.sort;
         let rows = sort_rows(self.team_rows(cx), key, desc);
         // One person alone sees no 身份 (design-roles 3.10).
-        let solo = crate::views::settings::solo(&self.services);
+        let solo = self.sidebar_snap.solo;
         let cols: [(TeamSortKey, &'static str, Option<gpui::Pixels>, bool); 5] = [
             (TeamSortKey::Name, m::TEAM_COL_MEMBER, None, false),
             (
@@ -1076,8 +1097,8 @@ impl AdminView {
                 }
             }
         }
-        recent.sort_by(|a, b| b.4.cmp(&a.4));
-        uses.sort_by(|a, b| b.1.cmp(&a.1));
+        recent.sort_by_key(|a| std::cmp::Reverse(a.4));
+        uses.sort_by_key(|a| std::cmp::Reverse(a.1));
         // With the server's split of 用量 by person and AI member, count this week's 话题 there:
         // whom a person asks most, or who asks an AI member most.
         let pairs = self
@@ -1119,15 +1140,15 @@ impl AdminView {
                 None => date,
             }
         });
-        let all = self.services.provider.members();
-        let role = TeamRole::of(&x, &all);
-        let solo = crate::views::settings::solo_in(&all);
+        let all = &self.sidebar_snap.members;
+        let role = TeamRole::of(&x, all);
+        let solo = self.sidebar_snap.solo;
         let level_word = role_word(role);
         let offer = crate::views::settings::roles_to_offer(
             &x,
             role,
-            self.services.me().as_deref(),
-            crate::views::settings::i_am_team_owner(&self.services),
+            self.sidebar_snap.me.as_ref().map(|m| m.id.as_str()),
+            self.sidebar_snap.role == Some(TeamRole::Owner),
         );
         // The 所有者 changes it here too; everyone else reads the word.
         let level: AnyElement = if offer.is_empty() {

@@ -108,6 +108,84 @@ pub struct FrameProbe {
     pub painted: Cell<Option<Instant>>,
 }
 
+/// Precomputed per-message metadata kept alongside `messages` so scroll frames
+/// never hit the provider, SQLite, local timezone locks, or O(M) member scans.
+#[derive(Clone)]
+struct RowMeta {
+    created_at: crate::data::Millis,
+    edited_at: Option<crate::data::Millis>,
+    deleted_at: Option<crate::data::Millis>,
+    body_len: usize,
+    id_non_empty: bool,
+    v2_stamp: u64,
+    day: Option<chrono::NaiveDate>,
+    date_label: gpui::SharedString,
+    clock: gpui::SharedString,
+    v2_special: Option<v2::Special>,
+    starts_rtl: bool,
+}
+
+/// Retained Markdown [`gpui_component::text::TextViewState`] for one timeline row
+/// so scrolling off-screen and back on-screen never re-parses Markdown or re-runs
+/// code syntax highlighting.
+struct RetainedBody {
+    state: Entity<gpui_component::text::TextViewState>,
+    source: gpui::SharedString,
+    _sub: Subscription,
+}
+
+/// Bounded two-generation LRU (max 256 live `Entity<TextViewState>`s) so local
+/// scrolling (±10–15 screens) reuses parsed Markdown states in O(1) without
+/// accumulating thousands of live GPUI entities/tasks on 10,000-message topics.
+#[derive(Default)]
+pub(super) struct BodyStateCache {
+    cur: std::collections::HashMap<String, RetainedBody>,
+    prev: std::collections::HashMap<String, RetainedBody>,
+}
+
+impl BodyStateCache {
+    const GEN_CAP: usize = 128;
+
+    fn clear(&mut self) {
+        self.cur.clear();
+        self.prev.clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn entity_id(&self, key: &str) -> Option<gpui::EntityId> {
+        self.cur
+            .get(key)
+            .or_else(|| self.prev.get(key))
+            .map(|b| b.state.entity_id())
+    }
+
+    fn get_or_promote(&mut self, key: &str) -> Option<&mut RetainedBody> {
+        if self.cur.contains_key(key) {
+            return self.cur.get_mut(key);
+        }
+        if let Some((k, v)) = self.prev.remove_entry(key) {
+            if self.cur.len() >= Self::GEN_CAP {
+                self.prev = std::mem::replace(
+                    &mut self.cur,
+                    std::collections::HashMap::with_capacity(Self::GEN_CAP),
+                );
+            }
+            return Some(self.cur.entry(k).or_insert(v));
+        }
+        None
+    }
+
+    fn insert(&mut self, key: String, body: RetainedBody) {
+        if self.cur.len() >= Self::GEN_CAP {
+            self.prev = std::mem::replace(
+                &mut self.cur,
+                std::collections::HashMap::with_capacity(Self::GEN_CAP),
+            );
+        }
+        self.cur.insert(key, body);
+    }
+}
+
 pub struct TimelineView {
     services: Services,
     /// Draw the v1 header band (the v2 shell draws its own title bar).
@@ -116,7 +194,12 @@ pub struct TimelineView {
     v2: bool,
     open: Option<(GroupId, TopicId)>,
     topic: Option<Topic>,
+    open_group: Option<crate::data::GroupSummary>,
     members: Vec<Member>,
+    members_by_id: std::collections::HashMap<crate::data::MemberId, Member>,
+    mention_targets: std::sync::Arc<[crate::markdown::MentionTarget]>,
+    members_gen: u64,
+    is_owner: bool,
     me: Option<String>,
     /// Text and mentions of the messages I recalled in this run, by id, for
     /// 重新编辑 (the server keeps none of it).
@@ -124,6 +207,16 @@ pub struct TimelineView {
     typing: Vec<String>,
     /// The window in memory, oldest first.
     messages: Vec<Message>,
+    /// Parallel 1:1 with `messages`.
+    row_meta: Vec<RowMeta>,
+    /// Reused across `refresh()` / `grow_window()` by `model::key(m)`.
+    row_meta_cache: std::collections::HashMap<String, RowMeta>,
+    /// Latest `v2_stamp` computed in `rebuild_row_meta` (checked by `v2_special`).
+    v2_stamp: u64,
+    /// Bumped on non-streaming topic/message/run changes (not on `grow_window` pagination).
+    v2_change_gen: u64,
+    /// Retained parsed Markdown states for rows around the viewport.
+    body_states: BodyStateCache,
     /// Older messages exist (in the provider, or trimmed from the window).
     has_older: bool,
     /// What the provider returned last time (before trimming).
@@ -143,8 +236,8 @@ pub struct TimelineView {
     /// Messages that arrived while the user was scrolled up.
     new_below: usize,
     list: ListState,
-    /// End of the visible range from the last user scroll.
-    visible_end: Rc<Cell<usize>>,
+    /// `(start, end)` of the visible range from the last user scroll.
+    visible_range: Rc<Cell<(usize, usize)>>,
     /// Height of the start block's title last frame (one or two lines).
     start_title_h: Rc<Cell<Pixels>>,
     /// How much of row 0 is above the viewport, read before the list lays
@@ -170,6 +263,13 @@ pub struct TimelineView {
     code_open: std::collections::HashMap<String, bool>,
     /// The message row under the pointer (its hover toolbar shows).
     hovered: Option<String>,
+    /// Quiet window while the user actively scrolls the wheel/trackpad: rows
+    /// passing under a stationary cursor record `pending_hover` without
+    /// triggering 60–120 Hz hover-toolbar re-renders mid-scroll.
+    scrolling_until: Option<Instant>,
+    pending_hover: Option<String>,
+    last_mouse_pos: Option<gpui::Point<Pixels>>,
+    scroll_hover_task: Option<gpui::Task<()>>,
     /// R2-12, E3: the thread is a Tab stop; ↑↓ move the row whose toolbar
     /// shows (the same toolbar as under the pointer).
     key_focus: gpui::FocusHandle,
@@ -249,6 +349,8 @@ pub struct TimelineView {
 /// space, from the last frame).
 #[derive(Default)]
 pub(super) struct DateMarks {
+    /// Key of the current top visible row (and whether it is the topic start row).
+    top_row: Option<(String, bool)>,
     /// The row's top in this frame (its mark paints before its label's).
     row_top: std::collections::HashMap<String, Pixels>,
     /// The middle of the row's own date label, from the row's top.
@@ -270,6 +372,7 @@ impl TimelineView {
     pub fn set_v2(&mut self, v2: bool, cx: &mut Context<Self>) {
         if self.v2 != v2 {
             self.v2 = v2;
+            self.rebuild_row_meta();
             // Rows change height: measure again, but keep the place (a
             // search hit opened before the page switched style).
             let following = self.list.is_following_tail();
@@ -314,20 +417,57 @@ impl TimelineView {
                     this.older_requested = false;
                     cx.notify();
                 }
-                let touches = changes.touches_topic(&g, &tid)
-                    || changes.any(|c| match c {
-                        Change::Topics { group_id } => *group_id == g,
-                        Change::Runs { group_id, topic_id } => *group_id == g && *topic_id == tid,
-                        // Connection: a message waiting to send shows whether it can.
-                        Change::RunLog { .. }
-                        | Change::Members
-                        | Change::Session
-                        | Change::Groups
-                        | Change::Connection => true,
-                        _ => false,
-                    });
-                if touches {
+                let full = changes.any(|c| match c {
+                    Change::Messages { group_id, topic_id }
+                    | Change::Artifacts { group_id, topic_id }
+                    | Change::Runs { group_id, topic_id } => *group_id == g && *topic_id == tid,
+                    Change::Topics { group_id } => *group_id == g,
+                    // Connection: a message waiting to send shows whether it can.
+                    Change::Members | Change::Session | Change::Groups | Change::Connection => true,
+                    _ => false,
+                });
+                if full {
+                    let streaming = this.messages.iter().rev().any(|m| m.streaming);
+                    if !streaming
+                        && changes.any(|c| {
+                            matches!(
+                                c,
+                                Change::Messages { .. }
+                                    | Change::Topics { .. }
+                                    | Change::Runs { .. }
+                            )
+                        })
+                    {
+                        this.v2_change_gen = this.v2_change_gen.wrapping_add(1);
+                    }
                     this.on_changes(cx);
+                    return;
+                }
+                let mut notify = false;
+                if changes.any(|c| {
+                    matches!(
+                        c,
+                        Change::Typing {
+                            group_id,
+                            topic_id
+                        } if *group_id == g && *topic_id == tid
+                    )
+                }) {
+                    this.typing = this.services.provider.typing(&g, &tid);
+                    notify = true;
+                }
+                if changes.any(|c| match c {
+                    Change::RunLog { run_id } => {
+                        this.runs.iter().any(|r| r.id == *run_id)
+                            || this.open_steps.contains(run_id)
+                    }
+                    _ => false,
+                }) {
+                    this.track_live(this.live_quiet, cx);
+                    notify = true;
+                }
+                if notify {
+                    cx.notify();
                 }
             }),
             cx.observe(&services.nav, |this, nav, cx| {
@@ -345,20 +485,35 @@ impl TimelineView {
         // (no blank band above it).
         let list = ListState::new(0, ListAlignment::Top, px(800.));
         list.set_follow_mode(FollowMode::Tail);
-        let visible_end: Rc<Cell<usize>> = Rc::default();
-        let end = visible_end.clone();
-        list.set_scroll_handler(move |event, _, _| end.set(event.visible_range.end));
+        let visible_range: Rc<Cell<(usize, usize)>> = Rc::default();
+        let range_cell = visible_range.clone();
+        let weak = cx.weak_entity();
+        list.set_scroll_handler(move |event, _, cx| {
+            let r = (event.visible_range.start, event.visible_range.end);
+            range_cell.set(r);
+            let _ = weak.update(cx, |this, cx| this.note_user_scroll(r, cx));
+        });
         let mut this = Self {
             services,
             show_header: true,
             v2: false,
             open: None,
             topic: None,
+            open_group: None,
             members: Vec::new(),
+            members_by_id: Default::default(),
+            mention_targets: std::sync::Arc::from([]),
+            members_gen: 1,
+            is_owner: false,
             me: None,
             recalled: Default::default(),
             typing: Vec::new(),
             messages: Vec::new(),
+            row_meta: Vec::new(),
+            row_meta_cache: Default::default(),
+            v2_stamp: 0,
+            v2_change_gen: 0,
+            body_states: Default::default(),
             has_older: false,
             provider_len: 0,
             provider_has_older: false,
@@ -370,7 +525,7 @@ impl TimelineView {
             unread_seen: false,
             new_below: 0,
             list,
-            visible_end,
+            visible_range,
             start_title_h: Rc::new(Cell::new(theme::type_scale::DISPLAY.1)),
             start_cut: px(0.),
             marked_seq: 0,
@@ -384,6 +539,10 @@ impl TimelineView {
             unfolded: Default::default(),
             code_open: Default::default(),
             hovered: None,
+            scrolling_until: None,
+            pending_hover: None,
+            last_mouse_pos: None,
+            scroll_hover_task: None,
             key_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             keyboard_row: false,
             key_focused: false,
@@ -437,9 +596,12 @@ impl TimelineView {
         self.remember_place();
         self.open = open;
         self.messages.clear();
+        self.row_meta.clear();
+        self.row_meta_cache.clear();
+        self.body_states.clear();
         self.list.reset(0);
         self.list.set_follow_mode(FollowMode::Tail);
-        self.visible_end.set(0);
+        self.visible_range.set((0, 0));
         self.wanted = (unread as usize + 10).clamp(WINDOW, WINDOW + PAGE);
         if let Some(wanted) = self.resume_wanted() {
             self.wanted = self.wanted.max(wanted);
@@ -453,6 +615,9 @@ impl TimelineView {
         self.marked_seq = 0;
         self.editing = None;
         self.hovered = None;
+        self.scrolling_until = None;
+        self.pending_hover = None;
+        self.scroll_hover_task = None;
         self.open_steps.clear();
         *self.date_marks.borrow_mut() = DateMarks::default();
         self.focus.clear();
@@ -546,16 +711,37 @@ impl TimelineView {
         let p = self.services.provider.clone();
         let Some((g, tid)) = self.open.clone() else {
             self.topic = None;
+            self.open_group = None;
             self.messages.clear();
+            self.row_meta.clear();
+            self.row_meta_cache.clear();
+            self.body_states.clear();
             self.list.reset(0);
             return;
         };
-        match p.session() {
-            SessionState::SignedIn { me, .. } => self.me = Some(me.id),
-            _ => self.me = None,
+        let (new_me, is_owner) = match p.session() {
+            SessionState::SignedIn { me, .. } => {
+                (Some(me.id), me.level == crate::data::MemberLevel::Owner)
+            }
+            _ => (None, false),
+        };
+        self.is_owner = is_owner;
+        let new_members = p.members();
+        if new_me != self.me || new_members != self.members {
+            self.me = new_me;
+            self.mention_targets = std::sync::Arc::from(crate::markdown::mention_targets(
+                &new_members,
+                self.me.as_deref(),
+            ));
+            self.members_by_id = new_members
+                .iter()
+                .map(|m| (m.id.clone(), m.clone()))
+                .collect();
+            self.members = new_members;
+            self.members_gen = self.members_gen.wrapping_add(1);
         }
-        self.members = p.members();
         self.topic = crate::data::topic_or_chat(p.as_ref(), &g, &tid);
+        self.open_group = p.groups().into_iter().find(|grp| grp.id == g);
         self.typing = p.typing(&g, &tid);
         self.runs = p.runs(&g, &tid);
         for run in &self.runs {
@@ -579,7 +765,8 @@ impl TimelineView {
 
         let old_first = self.messages.first().map(|m| model::key(m).to_string());
         let appended = model::appended(&self.messages, &messages);
-        let me = self.me.as_deref();
+        let me_owned = self.me.clone();
+        let me = me_owned.as_deref();
         let mine_appended = messages[messages.len() - appended..]
             .iter()
             .any(|m| Some(m.author_id.as_str()) == me);
@@ -588,10 +775,48 @@ impl TimelineView {
             .filter(|m| Some(m.author_id.as_str()) != me)
             .count();
         let ops = model::diff(&self.messages, &messages);
-        self.apply(&ops);
+        let (prefix, suffix) = if self.messages.is_empty() || messages.is_empty() {
+            (0, 0)
+        } else {
+            let max = self.messages.len().min(messages.len());
+            let pfx = self
+                .messages
+                .iter()
+                .zip(&messages)
+                .take_while(|(a, b)| model::key(a) == model::key(b))
+                .count();
+            let sfx = self
+                .messages
+                .iter()
+                .rev()
+                .zip(messages.iter().rev())
+                .take(max - pfx)
+                .take_while(|(a, b)| model::key(a) == model::key(b))
+                .count();
+            (pfx, sfx)
+        };
+        let old_len = self.messages.len();
+        let old_meta = std::mem::take(&mut self.row_meta);
         let grew_at_top =
             old_first.is_some() && messages.first().map(model::key) != old_first.as_deref();
         self.messages = messages;
+        self.rebuild_row_meta();
+        self.apply(&ops);
+        if old_meta.len() == old_len && (prefix > 0 || suffix > 0) {
+            let new_len = self.messages.len();
+            for (ix, old) in old_meta.iter().enumerate().take(prefix) {
+                if old.v2_special != self.row_meta[ix].v2_special {
+                    self.list.remeasure_items(ix..(ix + 2).min(new_len));
+                }
+            }
+            let new_suffix_start = new_len - suffix;
+            for j in 0..suffix {
+                let (o, n) = (old_len - suffix + j, new_suffix_start + j);
+                if old_meta[o].v2_special != self.row_meta[n].v2_special {
+                    self.list.remeasure_items(n..(n + 2).min(new_len));
+                }
+            }
+        }
         // Row 0 draws the start block, or the older-messages skeleton while
         // they load: measure it again when either changes.
         if (self.has_older != has_older || was_loading != self.provider_loading)
@@ -636,6 +861,158 @@ impl TimelineView {
         self.refresh_find();
         self.track_live(self.live_quiet, _cx);
         self.continue_focus(_cx);
+    }
+
+    fn rebuild_row_meta(&mut self) {
+        use std::hash::{Hash, Hasher};
+        let (decisions, v2_stamp) = if self.v2
+            && let Some((g, tid)) = &self.open
+        {
+            let decs = self.services.provider.topic_decisions(g, tid);
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            true.hash(&mut h);
+            self.members_gen.hash(&mut h);
+            self.v2_change_gen.hash(&mut h);
+            for d in &decs {
+                d.id.hash(&mut h);
+                d.by.hash(&mut h);
+                d.at.hash(&mut h);
+                d.text.hash(&mut h);
+            }
+            for r in &self.runs {
+                r.id.hash(&mut h);
+                r.bot_id.hash(&mut h);
+                r.status.hash(&mut h);
+                r.ended_at.hash(&mut h);
+            }
+            if let Some(ch) = self.services.provider.topic_changes(g, tid) {
+                ch.number.hash(&mut h);
+                ch.additions.hash(&mut h);
+                ch.deletions.hash(&mut h);
+                ch.files.hash(&mut h);
+                ch.checks_passed.hash(&mut h);
+                ch.checks_total.hash(&mut h);
+                ch.state.hash(&mut h);
+            }
+            (decs, h.finish().max(1))
+        } else {
+            (Vec::new(), 0)
+        };
+        self.v2_stamp = v2_stamp;
+        let mut next = Vec::with_capacity(self.messages.len());
+        for m in &self.messages {
+            let k = model::key(m);
+            let cached = self.row_meta_cache.get(k);
+            let (day, date_label, clock) = match cached {
+                Some(c) if c.created_at == m.created_at => {
+                    (c.day, c.date_label.clone(), c.clock.clone())
+                }
+                _ => {
+                    let day = model::local_day(m.created_at);
+                    (
+                        day,
+                        gpui::SharedString::from(v2::date_label_for_day(day)),
+                        gpui::SharedString::from(model::clock(m.created_at)),
+                    )
+                }
+            };
+            let same_body = cached.is_some_and(|c| {
+                c.created_at == m.created_at
+                    && c.edited_at == m.edited_at
+                    && c.deleted_at == m.deleted_at
+                    && c.body_len == m.body.len()
+                    && c.id_non_empty == !m.id.is_empty()
+                    && !m.streaming
+            });
+            let starts_rtl = match cached {
+                Some(c) if same_body => c.starts_rtl,
+                _ => crate::markdown::starts_rtl(&m.body),
+            };
+            let v2_special = if !self.v2 {
+                None
+            } else if let Some(c) = cached.filter(|c| same_body && c.v2_stamp == v2_stamp) {
+                c.v2_special.clone()
+            } else {
+                self.compute_v2_special(m, &decisions)
+            };
+            let meta = RowMeta {
+                created_at: m.created_at,
+                edited_at: m.edited_at,
+                deleted_at: m.deleted_at,
+                body_len: m.body.len(),
+                id_non_empty: !m.id.is_empty(),
+                v2_stamp,
+                day,
+                date_label,
+                clock,
+                v2_special,
+                starts_rtl,
+            };
+            if self.row_meta_cache.len() < 12_000 || self.row_meta_cache.contains_key(k) {
+                self.row_meta_cache.insert(k.to_string(), meta.clone());
+            }
+            next.push(meta);
+        }
+        if self.row_meta_cache.len() > 2 * self.messages.len().max(WINDOW) {
+            self.row_meta_cache.clear();
+            for (m, meta) in self.messages.iter().zip(&next) {
+                self.row_meta_cache
+                    .insert(model::key(m).to_string(), meta.clone());
+            }
+        }
+        self.row_meta = next;
+    }
+
+    pub(super) fn body_state_for(
+        &mut self,
+        slot_key: &str,
+        row_key: &str,
+        source: &gpui::SharedString,
+        cx: &mut Context<Self>,
+    ) -> Entity<gpui_component::text::TextViewState> {
+        use gpui::AppContext as _;
+        if let Some(entry) = self.body_states.get_or_promote(slot_key) {
+            let same = (entry.source.as_ptr() == source.as_ptr()
+                && entry.source.len() == source.len())
+                || entry.source == *source;
+            if !same {
+                entry.source = source.clone();
+                let state = entry.state.clone();
+                state.update(cx, |s, cx| s.set_text(source.as_str(), cx));
+                return state;
+            }
+            return entry.state.clone();
+        }
+        let initial = source.clone();
+        let state = cx.new(|cx| {
+            gpui_component::text::TextViewState::markdown(initial.as_str(), cx).selectable(true)
+        });
+        let doc_sig = |s: &gpui_component::text::TextViewState| {
+            let rt = s.rendered_text();
+            (
+                s.list_state().item_count(),
+                rt.source().as_ptr() as usize,
+                rt.source().len(),
+            )
+        };
+        let last_doc = Cell::new(doc_sig(state.read(cx)));
+        let key_owned = row_key.to_string();
+        let sub = cx.observe(&state, move |this, s, cx| {
+            let sig = doc_sig(s.read(cx));
+            if sig != last_doc.replace(sig) {
+                this.remeasure_key(&key_owned);
+                cx.notify();
+            }
+        });
+        self.body_states.insert(
+            slot_key.to_string(),
+            RetainedBody {
+                state: state.clone(),
+                source: source.clone(),
+                _sub: sub,
+            },
+        );
+        state
     }
 
     fn apply(&self, ops: &[ListOp]) {
@@ -723,7 +1100,7 @@ impl TimelineView {
         let seq = if following {
             topic.last_seq
         } else {
-            let end = self.visible_end.get().min(self.messages.len());
+            let end = self.visible_range.get().1.min(self.messages.len());
             self.messages[..end]
                 .iter()
                 .map(|m| m.created_seq)
@@ -744,6 +1121,114 @@ impl TimelineView {
             author_id: (self.me.as_deref() != Some(message.author_id.as_str()))
                 .then(|| message.author_id.clone()),
         });
+    }
+
+    pub(super) fn message_by_key(&self, key: &str) -> Option<&Message> {
+        self.row_index(key).and_then(|ix| self.messages.get(ix))
+    }
+
+    pub(super) fn quote_by_key(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(ix) = self.row_index(key) else {
+            return;
+        };
+        let message = &self.messages[ix];
+        cx.emit(TimelineEvent::Quote {
+            group_id: message.group_id.clone(),
+            topic_id: message.topic_id.clone(),
+            message_id: message.id.clone(),
+            author_id: (self.me.as_deref() != Some(message.author_id.as_str()))
+                .then(|| message.author_id.clone()),
+        });
+    }
+
+    pub(super) fn is_scrolling(&self, cx: &App) -> bool {
+        self.scrolling_until
+            .is_some_and(|until| cx.background_executor().now() < until)
+    }
+
+    fn key_in_range(&self, key: &str, range: (usize, usize)) -> bool {
+        self.row_index(key)
+            .is_some_and(|ix| (range.0..range.1).contains(&ix))
+    }
+
+    fn note_user_scroll(&mut self, visible: (usize, usize), cx: &mut Context<Self>) {
+        const SCROLL_HOVER_QUIET: Duration = Duration::from_millis(120);
+        // NOTE: Called from inside `ListState`'s `scroll_handler` while `ListState`
+        // holds a mutable borrow on its inner `RefCell`. Never touch `self.list` here.
+        let now = cx.background_executor().now();
+        self.scrolling_until = Some(now + SCROLL_HOVER_QUIET);
+        if self
+            .pending_hover
+            .as_deref()
+            .is_some_and(|k| !self.key_in_range(k, visible))
+        {
+            self.pending_hover = None;
+        }
+        if !self.keyboard_row
+            && self.menu_open.is_none()
+            && self.reacting.is_none()
+            && let Some(cur) = self.hovered.take()
+        {
+            if self.pending_hover.is_none() && self.key_in_range(&cur, visible) {
+                self.pending_hover = Some(cur);
+            }
+            cx.notify();
+        }
+        if self.scroll_hover_task.is_none() {
+            self.scroll_hover_task = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    let wait = this.read_with(cx, |this, cx| {
+                        this.scrolling_until.and_then(|until| {
+                            let now = cx.background_executor().now();
+                            (now < until).then(|| until - now)
+                        })
+                    });
+                    match wait {
+                        Ok(Some(d)) => cx.background_executor().timer(d).await,
+                        Ok(None) => break,
+                        Err(_) => return,
+                    }
+                }
+                let _ = this.update(cx, |this, cx| {
+                    this.scrolling_until = None;
+                    this.scroll_hover_task = None;
+                    if !this.keyboard_row && this.menu_open.is_none() && this.reacting.is_none() {
+                        let visible = this.visible_range.get();
+                        let next = this
+                            .pending_hover
+                            .take()
+                            .filter(|k| visible == (0, 0) || this.key_in_range(k, visible));
+                        if this.hovered != next {
+                            this.hovered = next;
+                            cx.notify();
+                        }
+                    }
+                });
+            }));
+        }
+    }
+
+    fn note_pointer_move(&mut self, pos: gpui::Point<Pixels>, cx: &mut Context<Self>) {
+        let moved = self
+            .last_mouse_pos
+            .is_some_and(|p| (p.x - pos.x).abs() + (p.y - pos.y).abs() > px(1.));
+        self.last_mouse_pos = Some(pos);
+        if moved && self.scrolling_until.take().is_some() {
+            self.scroll_hover_task = None;
+            let visible = self.visible_range.get();
+            if !self.keyboard_row
+                && self.menu_open.is_none()
+                && self.reacting.is_none()
+                && let Some(next) = self
+                    .pending_hover
+                    .take()
+                    .filter(|k| visible == (0, 0) || self.key_in_range(k, visible))
+                && self.hovered.as_ref() != Some(&next)
+            {
+                self.hovered = Some(next);
+                cx.notify();
+            }
+        }
     }
 
     /// Asks the composer to @ `member_id` (a click on their avatar).
@@ -901,6 +1386,11 @@ impl TimelineView {
     pub fn cards_on_screen(&self) -> impl Iterator<Item = &str> {
         self.cards_shown.iter().map(String::as_str)
     }
+
+    /// Set of card message ids painted last frame (for `TopicPage` change detection).
+    pub fn cards_shown_set(&self) -> &std::collections::BTreeSet<String> {
+        &self.cards_shown
+    }
 }
 
 impl Render for TimelineView {
@@ -953,12 +1443,29 @@ impl Render for TimelineView {
         let card_visible = std::mem::take(&mut self.card_seen);
         if card_visible != self.card_visible {
             self.card_visible = card_visible;
-            cx.defer_in(window, |_, _, cx| cx.notify());
+            if self.show_header {
+                cx.defer_in(window, |_, _, cx| cx.notify());
+            }
         }
 
         // The content's scroll offset in pixels (also right while the list
         // follows the tail, when its logical top is past the last row).
         self.start_cut = -self.list.scroll_px_offset_for_scrollbar().y;
+        if self.v2 {
+            let top = self.list.logical_scroll_top();
+            let top_row = self.messages.get(top.item_ix).map(|m| {
+                (
+                    model::key(m).to_string(),
+                    top.item_ix == 0 && !self.has_older,
+                )
+            });
+            let mut marks = self.date_marks.borrow_mut();
+            if marks.row_top.len() > 512 {
+                marks.row_top.clear();
+                marks.label_mid.clear();
+            }
+            marks.top_row = top_row;
+        }
         let view: Entity<Self> = cx.entity();
         let timeline = list(self.list.clone(), move |ix, window, cx| {
             view.update(cx, |this, cx| this.render_row(ix, window, cx))
@@ -1025,17 +1532,25 @@ impl Render for TimelineView {
         // gone under the header line, that day floats as a pill (h24, float
         // surface) 2 under it. It is the label's own place, so the same date
         // never shows twice, and nothing behind the pill but the label hides.
-        let sticky_date = (self.v2 && jump_unread.is_none())
+        let sticky_ix = (self.v2 && jump_unread.is_none())
             .then(|| self.list.logical_scroll_top())
             .filter(|top| self.date_label_gone(top.item_ix, top.offset_in_item))
-            .and_then(|top| self.messages.get(top.item_ix));
-        self.sticky_row = sticky_date.map(|m| model::key(m).to_string());
+            .and_then(|top| {
+                let m = self.messages.get(top.item_ix)?;
+                let label = self
+                    .row_meta
+                    .get(top.item_ix)
+                    .map(|meta| meta.date_label.clone())
+                    .unwrap_or_else(|| v2::date_label(m.created_at).into());
+                Some((model::key(m).to_string(), label))
+            });
+        self.sticky_row = sticky_ix.as_ref().map(|(k, _)| k.clone());
         // A native page that fills the row under the pill's place would be
         // cut across its whole width below the pill (a blank strip in the
         // card): while one shows there the pill is not drawn, and the page
         // is cut at the header line like every other row.
         let page_under = crate::ui::web_embed::page_under_band(window, cx);
-        let sticky_date = sticky_date.map(|m| {
+        let sticky_date = sticky_ix.map(|(_, label)| {
             use crate::ui::native::{NativeType as _, native_colors};
             let n = native_colors(cx);
             div()
@@ -1061,7 +1576,7 @@ impl Render for TimelineView {
                         .n_section()
                         .n_figures()
                         .text_color(n.secondary)
-                        .child(v2::date_label(m.created_at))
+                        .child(label)
                 }))
         });
         // §2.2: content scrolls under the header band with no fade. When
@@ -1085,6 +1600,9 @@ impl Render for TimelineView {
             .id("timeline")
             .track_focus(&self.key_focus)
             .key_context(KEY_CONTEXT)
+            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
+                this.note_pointer_move(event.position, cx);
+            }))
             .on_action(
                 cx.listener(|this, _: &crate::views::rail::SelectPrevious, _, cx| {
                     this.move_keyboard_row(-1, cx)
@@ -1157,8 +1675,23 @@ impl TimelineView {
             return false;
         };
         let start = ix == 0 && !self.has_older;
-        let prev = ix.checked_sub(1).and_then(|i| self.messages.get(i));
-        let own_label = start || model::starts_day(prev, message);
+        let cur_day = self
+            .row_meta
+            .get(ix)
+            .map(|m| m.day)
+            .unwrap_or_else(|| model::local_day(message.created_at));
+        let own_label = start
+            || match ix.checked_sub(1) {
+                None => true,
+                Some(pi) => {
+                    let prev_day = self.row_meta.get(pi).map(|m| m.day).unwrap_or_else(|| {
+                        self.messages
+                            .get(pi)
+                            .and_then(|p| model::local_day(p.created_at))
+                    });
+                    prev_day != cur_day
+                }
+            };
         if !own_label {
             return true;
         }
@@ -1191,12 +1724,20 @@ impl TimelineView {
                 let Some(top) = marks.row_top.get(&key).copied() else {
                     return;
                 };
-                // A first or moved label: draw once more so the pill reads
-                // the new place.
+                // Only refresh the window when the top visible row's own date
+                // label differs from what `date_label_gone` assumed this frame.
                 let mid = bounds.center().y - top;
+                let is_top = marks
+                    .top_row
+                    .as_ref()
+                    .filter(|(k, _)| k == &key)
+                    .map(|(_, is_start)| *is_start);
                 let old = marks.label_mid.insert(key, mid);
-                if old.is_none_or(|old| (old - mid).abs() > px(0.5)) {
-                    window.refresh();
+                if let Some(is_start) = is_top {
+                    let prev = old.or((!is_start).then_some(space::S32));
+                    if prev.is_none_or(|p| (p - mid).abs() > px(0.5)) {
+                        window.refresh();
+                    }
                 }
             },
             |_, _, _, _| {},
@@ -1757,5 +2298,113 @@ mod keyboard_tests {
         }
         cx.run_until_parked();
         assert_eq!(events.borrow().as_slice(), &[mention, quote.clone(), quote]);
+    }
+
+    #[gpui::test]
+    fn wheel_scroll_suppresses_hover_churn_until_settled_or_mouse_moved(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{Modifiers, ScrollDelta, ScrollEvent, TouchPhase, point, px};
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            bind_keys(cx);
+        });
+        let provider: Arc<dyn ChatProvider> = V2Samples::new();
+        let chat = crate::data::main_topic_id(DEV);
+        for i in 0..45 {
+            provider.send(crate::data::SendRequest {
+                group_id: DEV.into(),
+                topic_id: chat.clone(),
+                body: format!("scroll-hover row {i}"),
+                mentions: Vec::new(),
+                quote_of: None,
+            });
+        }
+        let (view, cx) = cx.add_window_view(move |_, cx| {
+            let services = Services::new(provider, cx);
+            services
+                .nav
+                .update(cx, |nav, cx| nav.open_group_chat(DEV.into(), cx));
+            TimelineView::new(services, cx)
+        });
+        cx.run_until_parked();
+
+        // 1. Idle pointer move activates hover immediately (aim into the middle of the list
+        // viewport so the bottom `jump-latest` strip appearing on scroll never covers `cursor`).
+        let row = cx.debug_bounds("message-row").expect("visible message row");
+        let cursor = point(row.left() + px(80.), (row.top() - px(120.)).max(px(120.)));
+        cx.simulate_mouse_move(cursor, None, Modifiers::none());
+        cx.run_until_parked();
+        let initial_hover = view.read_with(cx, |this, _| this.hovered.clone());
+        assert!(
+            initial_hover.is_some(),
+            "hover activates immediately when idle"
+        );
+
+        // 2. Wheel scroll clears active hover once and suppresses hover churn across wheel ticks.
+        for _ in 0..4 {
+            cx.simulate_event(ScrollEvent {
+                position: cursor,
+                delta: ScrollDelta::Pixels(point(px(0.), px(48.))),
+                modifiers: Modifiers::none(),
+                touch_phase: TouchPhase::Moved,
+                ..Default::default()
+            });
+        }
+        assert_eq!(
+            view.read_with(cx, |this, _| this.hovered.clone()),
+            None,
+            "active hover clears during wheel scrolling so passing rows do not rebuild toolbars"
+        );
+        assert!(
+            view.read_with(cx, |this, app| this.is_scrolling(app)),
+            "scroll quiet window is active"
+        );
+
+        // 3. Advancing past the 120 ms quiet window settles hover onto the row under cursor.
+        cx.executor().advance_clock(Duration::from_millis(150));
+        cx.run_until_parked();
+        assert!(
+            view.read_with(cx, |this, app| !this.is_scrolling(app)),
+            "scroll quiet window expired"
+        );
+        assert!(
+            view.read_with(cx, |this, _| this.hovered.is_some()),
+            "hover settles onto the stationary row once scrolling stops"
+        );
+
+        // 4. Deliberate mouse movement mid-scroll exits the quiet window immediately.
+        cx.simulate_event(ScrollEvent {
+            position: cursor,
+            delta: ScrollDelta::Pixels(point(px(0.), px(-48.))),
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Moved,
+            ..Default::default()
+        });
+        assert!(view.read_with(cx, |this, _| this.hovered.is_none()));
+        cx.simulate_mouse_move(point(cursor.x + px(8.), cursor.y), None, Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            view.read_with(cx, |this, app| !this.is_scrolling(app)
+                && this.hovered.is_some()),
+            "deliberate pointer move restores hover immediately without waiting for timer"
+        );
+
+        // 5. If a fast fling jumps `visible_range` past the previously hovered row without a
+        // new message row firing `on_hover(true)` (e.g. cursor lands on a divider/gap),
+        // `hovered` must settle to `None` instead of ghost-hovering an off-screen row.
+        view.update(cx, |this, cx| {
+            this.hovered = Some("offscreen-ghost".into());
+            this.pending_hover = Some("offscreen-ghost".into());
+            this.visible_range.set((0, 5));
+            this.note_user_scroll((0, 5), cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(150));
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |this, _| this.hovered.clone()),
+            None,
+            "off-screen pending_hover is evicted instead of ghost-hovering after scroll settles"
+        );
     }
 }

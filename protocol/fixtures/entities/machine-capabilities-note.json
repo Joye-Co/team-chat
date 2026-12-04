@@ -1,0 +1,23 @@
+{
+  "kind": "Machine",
+  "valid": true,
+  "description": "machine with note and host capabilities",
+  "value": {
+    "id": "01JBX0MACHINE00000000000AV",
+    "name": "Alice 的 MacBook",
+    "labels": [
+      "mac"
+    ],
+    "createdBy": "01JBX0ALICE0000000000000AB",
+    "createdAt": 1762128000000,
+    "connected": true,
+    "healthy": true,
+    "runningRuns": [],
+    "note": "Ubuntu 24.04",
+    "capabilities": [
+      "sudo",
+      "docker",
+      "node_22.0"
+    ]
+  }
+}

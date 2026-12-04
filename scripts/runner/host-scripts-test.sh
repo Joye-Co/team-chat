@@ -1,10 +1,95 @@
 #!/usr/bin/env bash
-# Tests of host-setup.sh (retire_homes, the host rustup step) and runner-vm (export rules, no
-# home commands) in a throwaway privileged container, never on a real host:
+# Tests of host-setup-direct.sh (syntax, options, --dry-run; runs anywhere) and of
+# host-setup.sh (retire_homes, the host rustup step) + runner-vm (export rules, no home
+# commands) in a throwaway privileged container, never on a real host:
 #   docker run --rm --privileged -v "$PWD":/w ubuntu:24.04 bash /w/scripts/runner/host-scripts-test.sh
 set -euo pipefail
-[[ -f /.dockerenv ]] || { echo "run it in a container (see the header)" >&2; exit 1; }
 here="$(cd "$(dirname "$0")" && pwd)"
+
+echo "== host-setup-direct"
+direct="$here/host-setup-direct.sh"
+bash -n "$direct"
+echo "PASS bash -n host-setup-direct.sh"
+
+help_out="$("$direct" --help)"
+[[ -n "$help_out" ]] || { echo "FAIL --help produced empty output"; exit 1; }
+! grep -qE '^#|^set -|^error:' <<<"$help_out" || { echo "FAIL --help leaked shell/comment prefix"; exit 1; }
+grep -q -- '--dry-run' <<<"$help_out" || { echo "FAIL --help missing --dry-run"; exit 1; }
+"$direct" -h >/dev/null
+echo "PASS --help and -h"
+
+bad_calls=(
+  "--no-such-flag"
+  "unexpected-positional"
+  "--user"
+  "--user root"
+  "--user -bad"
+  "--work-root"
+  "--work-root relative/dir"
+  "--work-root /"
+  "--daemon-version"
+  "--daemon-version 1.2"
+)
+for call in "${bad_calls[@]}"; do
+  # shellcheck disable=SC2086
+  if "$direct" $call >/dev/null 2>&1; then
+    echo "FAIL expected rejection for: $call"
+    exit 1
+  fi
+done
+echo "PASS invalid options and values rejected"
+
+out_default="$("$direct" --dry-run)"
+grep -q 'runsIn: "host"' <<<"$out_default" || { echo "FAIL default dry-run missing runsIn: host"; exit 1; }
+grep -q 'user:           agent ' <<<"$out_default" || { echo "FAIL default dry-run missing agent user"; exit 1; }
+grep -q '/etc/sudoers.d/agent (agent ALL=(ALL) NOPASSWD:ALL, mode 0440)' <<<"$out_default" || { echo "FAIL default dry-run missing sudoers plan"; exit 1; }
+grep -q 'visudo -cf' <<<"$out_default" || { echo "FAIL default dry-run missing visudo check"; exit 1; }
+grep -q 'docker.io docker-buildx' <<<"$out_default" || { echo "FAIL default dry-run missing docker install"; exit 1; }
+grep -q 'usermod -aG docker agent' <<<"$out_default" || { echo "FAIL default dry-run missing docker group"; exit 1; }
+grep -q 'loginctl enable-linger agent' <<<"$out_default" || { echo "FAIL default dry-run missing linger"; exit 1; }
+grep -q 'work_root = "/srv/runner/runs"' <<<"$out_default" || { echo "FAIL default dry-run missing work_root"; exit 1; }
+grep -q 'install-daemon.sh --owner agent --version latest' <<<"$out_default" || { echo "FAIL default dry-run missing install-daemon"; exit 1; }
+if grep -qE '^\[vm\]' <<<"$out_default"; then
+  echo "FAIL default dry-run starter daemon.toml must not include [vm]"
+  exit 1
+fi
+echo "PASS --dry-run defaults (--sudo, --docker)"
+
+out_custom="$("$direct" --dry-run --user alice --no-sudo --no-docker --work-root /data/runs --daemon-version v1.4.0)"
+grep -q 'user:           alice ' <<<"$out_custom" || { echo "FAIL custom dry-run missing alice user"; exit 1; }
+grep -q 'sudo:           disabled (--no-sudo' <<<"$out_custom" || { echo "FAIL --no-sudo missing disabled message"; exit 1; }
+if grep -q 'NOPASSWD:ALL' <<<"$out_custom"; then
+  echo "FAIL --no-sudo must not plan NOPASSWD:ALL"
+  exit 1
+fi
+grep -q 'docker:         disabled (--no-docker' <<<"$out_custom" || { echo "FAIL --no-docker missing disabled message"; exit 1; }
+if grep -q 'usermod -aG docker' <<<"$out_custom" || grep -q 'docker\.io' <<<"$out_custom"; then
+  echo "FAIL --no-docker must not plan Docker install or group"
+  exit 1
+fi
+grep -q 'loginctl enable-linger alice' <<<"$out_custom" || { echo "FAIL custom dry-run missing linger for alice"; exit 1; }
+grep -q 'work_root = "/data/runs"' <<<"$out_custom" || { echo "FAIL custom dry-run missing /data/runs"; exit 1; }
+grep -q 'install-daemon.sh --owner alice --version 1.4.0' <<<"$out_custom" || { echo "FAIL custom dry-run missing daemon version 1.4.0"; exit 1; }
+if grep -qE '^\[vm\]' <<<"$out_custom"; then
+  echo "FAIL custom dry-run starter daemon.toml must not include [vm]"
+  exit 1
+fi
+echo "PASS --dry-run with --no-sudo and --no-docker"
+
+out_re_enable="$("$direct" --dry-run --no-sudo --sudo --no-docker --docker)"
+grep -q 'NOPASSWD:ALL' <<<"$out_re_enable" || { echo "FAIL --sudo did not re-enable sudo"; exit 1; }
+grep -q 'usermod -aG docker' <<<"$out_re_enable" || { echo "FAIL --docker did not re-enable docker"; exit 1; }
+echo "PASS --sudo and --docker flags override --no-sudo and --no-docker"
+
+if [[ ! -f /.dockerenv ]]; then
+  if [[ "${HOST_SCRIPTS_REQUIRE_CONTAINER:-0}" == "1" ]]; then
+    echo "run the container tests in a container (see the header)" >&2
+    exit 1
+  fi
+  echo "SKIP container-only tests (retire_homes, runner-vm, host rustup): not running inside a container"
+  exit 0
+fi
+
 apt-get update -qq >/dev/null
 apt-get install -yqq e2fsprogs util-linux sudo curl ca-certificates >/dev/null 2>&1
 id runner >/dev/null 2>&1 || useradd --create-home runner

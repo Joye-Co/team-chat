@@ -66,9 +66,12 @@ Before `welcome` the daemon sends nothing else, and the server sends nothing but
 { t: "hello", protocol: 1,
   machine: { id?: string, name: string, labels: string[], daemonVersion: string,
              os: string, arch: string, maxParallelRuns: number,
-             features?: string[] /* 1.1, see "1.1 features" */, takeoverUrl?: string /* 1.1 */ },
+             features?: string[] /* 1.1, see "1.1 features" */, takeoverUrl?: string /* 1.1 */,
+             publicKey?: string /* accounts */, runsIn?: "host" | "vm" /* github */,
+             capabilities?: string[] /* <= 16, ^[a-z0-9][a-z0-9._-]{0,31}$, e.g. "sudo", "docker" */ },
   clis: CliInfo[], health: Health, runs: RunCursor[] }
   // machine.id is the configured id (optional); the token is authoritative.
+  // machine.capabilities lists host capabilities detected or configured on the machine (at most 16).
   // runs = every run the daemon still holds (running, or finished with frames not yet acked)
 
 { t: "heartbeat", at, health: Health, runs: RunCursor[],

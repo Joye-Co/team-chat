@@ -253,11 +253,11 @@ impl AdminView {
         // What the AI 服务 page saved last wins over what 总览 read when it opened.
         let ai_configured = self
             .ai
-            .read(cx)
-            .saved()
+            .as_ref()
+            .and_then(|ai| ai.read(cx).saved())
             .map(|s| s.provider.is_some())
             .or(self.team.ai_configured);
-        let members = self.services.provider.members();
+        let members = &self.sidebar_snap.members;
         let active: Vec<_> = members.iter().filter(|x| !x.deactivated).collect();
         let ai = active.iter().filter(|x| x.kind == MemberKind::Bot).count();
         let people = active.len() - ai;

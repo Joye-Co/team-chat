@@ -57,7 +57,12 @@ pub const TEXT_MAX: Pixels = crate::ui::native::tokens::layout::IN_THREAD;
 
 /// The date divider label: `11月3日 周一`.
 pub fn date_label(at: crate::data::Millis) -> String {
-    let Some(day) = model::local_day(at) else {
+    date_label_for_day(model::local_day(at))
+}
+
+/// [`date_label`] for an already-computed local `NaiveDate`.
+pub fn date_label_for_day(day: Option<chrono::NaiveDate>) -> String {
+    let Some(day) = day else {
         return String::new();
     };
     let w = crate::copy::weekday(day.weekday());
@@ -80,8 +85,18 @@ pub fn date_divider(at: crate::data::Millis, first: bool, cx: &App) -> AnyElemen
 
 /// [`date_divider`] with `mark` laid over the label line (the sticky date
 /// reads where it paints).
+#[allow(dead_code)]
 pub fn date_divider_marked(at: crate::data::Millis, mark: AnyElement, cx: &App) -> AnyElement {
     divider(date_label(at), false, Some(mark), cx)
+}
+
+/// [`date_divider_marked`] for a preformatted `label`.
+pub fn date_divider_labeled(
+    label: impl Into<SharedString>,
+    mark: AnyElement,
+    cx: &App,
+) -> AnyElement {
+    divider(label, false, Some(mark), cx)
 }
 
 /// The one divider recipe of a thread (§2.17): the date and `新消息` both
@@ -151,6 +166,7 @@ pub fn result_parts(body: &str) -> Option<(String, String)> {
 
 /// A v2 row that replaces a whole message: it carries its own header, so it
 /// never joins or continues an author group (§7.6).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Special {
     /// `Jojo 转给了 Forge`.
     Routed(String),
@@ -198,7 +214,7 @@ impl TimelineView {
 
     /// The member of `id` in the open 群.
     fn v2_member(&self, id: &str) -> Option<&Member> {
-        self.members.iter().find(|m| m.id == id)
+        self.members_by_id.get(id)
     }
 
     /// The sender line of a message block (NATIVE.md §9.2): the name in
@@ -224,11 +240,20 @@ impl TimelineView {
         muted: bool,
         cx: &App,
     ) -> AnyElement {
+        self.v2_meta_clock(author, model::clock(at).into(), muted, cx)
+    }
+
+    pub(super) fn v2_meta_clock(
+        &self,
+        author: Option<&Member>,
+        time: gpui::SharedString,
+        muted: bool,
+        cx: &App,
+    ) -> AnyElement {
         let k = native_colors(cx);
         let role = author
             .and_then(|a| a.role.clone())
             .filter(|r| !r.trim().is_empty());
-        let time = model::clock(at);
         let name = ui::truncating(
             "sender-name",
             // D1-56: the avatar sits in the gutter; no emoji "avatar" again.
@@ -271,9 +296,35 @@ impl TimelineView {
             .into_any_element()
     }
 
-    /// What replaces `message` in the v2 style, or `None` for a normal
-    /// message.
+    /// Cached lookup of what replaces `message` in the v2 style (`find.rs`),
+    /// falling back to computing it when outside `row_meta_cache`.
     pub(super) fn v2_special(&self, message: &Message) -> Option<Special> {
+        if self.v2
+            && !message.streaming
+            && let Some(meta) = self.row_meta_cache.get(model::key(message))
+            && meta.v2_stamp == self.v2_stamp
+            && meta.created_at == message.created_at
+            && meta.edited_at == message.edited_at
+            && meta.deleted_at == message.deleted_at
+            && meta.body_len == message.body.len()
+            && meta.id_non_empty == !message.id.is_empty()
+        {
+            return meta.v2_special.clone();
+        }
+        let decisions = self
+            .services
+            .provider
+            .topic_decisions(&message.group_id, &message.topic_id);
+        self.compute_v2_special(message, &decisions)
+    }
+
+    /// What replaces `message` in the v2 style, computed once per refresh
+    /// using the topic's pre-fetched `decisions`.
+    pub(super) fn compute_v2_special(
+        &self,
+        message: &Message,
+        decisions: &[crate::data::v2::Decision],
+    ) -> Option<Special> {
         if message.deleted_at.is_some() || message.id.is_empty() {
             return None;
         }
@@ -291,14 +342,11 @@ impl TimelineView {
             return Some(Special::Routed(to.name.clone()));
         }
         if !bot
-            && let Some(d) = self
-                .services
-                .provider
-                .topic_decisions(&message.group_id, &message.topic_id)
-                .into_iter()
+            && let Some(d) = decisions
+                .iter()
                 .find(|d| d.by == message.author_id && (d.at - message.created_at).abs() < 60_000)
         {
-            return Some(Special::Decision(d.text));
+            return Some(Special::Decision(d.text.clone()));
         }
         if bot && let Some((title, rest)) = result_parts(&message.body) {
             let proof = self
@@ -318,29 +366,29 @@ impl TimelineView {
         None
     }
 
-    /// A row that replaces the whole message in the v2 style, or `None` for
-    /// a normal message, and whether a double-click anywhere on it replies
-    /// (the 转给 line; the done card takes it in its text column, 选了 has a
-    /// click of its own).
-    pub(super) fn v2_special_row(
+    /// Renders a precomputed `Special` row in the v2 style, and whether a
+    /// double-click anywhere on it replies (the 转给 line; the done card takes
+    /// it in its text column, 选了 has a click of its own).
+    pub(super) fn v2_special_row_from(
         &mut self,
         message: &Message,
         key: &str,
+        clock: gpui::SharedString,
+        special: Special,
         cx: &mut Context<Self>,
-    ) -> Option<(AnyElement, bool)> {
-        let special = self.v2_special(message)?;
+    ) -> (AnyElement, bool) {
         let author = self.v2_member(&message.author_id).cloned();
-        Some(match special {
-            Special::Routed(to) => (self.v2_routing_row(message, author.as_ref(), &to, cx), true),
+        match special {
+            Special::Routed(to) => (self.v2_routing_row(author.as_ref(), &to, clock, cx), true),
             Special::Decision(text) => (
-                self.v2_decision_row(message, author.as_ref(), &text, cx),
+                self.v2_decision_row(message, author.as_ref(), &text, clock, cx),
                 false,
             ),
             Special::Done { title, rest, proof } => (
-                self.v2_done_card(message, key, author.as_ref(), title, rest, proof, cx),
+                self.v2_done_card(message, key, author.as_ref(), clock, title, rest, proof, cx),
                 false,
             ),
-        })
+        }
     }
 
     /// A quiet one-line system row (NATIVE.md §9.2: 转给, 选了): Callout
@@ -348,7 +396,7 @@ impl TimelineView {
     fn system_row(
         lead: Option<AnyElement>,
         text: String,
-        at: crate::data::Millis,
+        clock: gpui::SharedString,
         cx: &App,
     ) -> gpui::Div {
         let k = native_colors(cx);
@@ -367,15 +415,15 @@ impl TimelineView {
                     .flex_none()
                     .n_figures()
                     .text_color(k.tertiary)
-                    .child(model::clock(at)),
+                    .child(clock),
             )
     }
 
     fn v2_routing_row(
         &self,
-        message: &Message,
         author: Option<&Member>,
         to: &str,
+        clock: gpui::SharedString,
         cx: &App,
     ) -> AnyElement {
         let text = fill(
@@ -387,7 +435,7 @@ impl TimelineView {
         );
         div()
             .px(space::S8)
-            .child(Self::system_row(None, text, message.created_at, cx))
+            .child(Self::system_row(None, text, clock, cx))
             .into_any_element()
     }
 
@@ -396,6 +444,7 @@ impl TimelineView {
         message: &Message,
         author: Option<&Member>,
         text: &str,
+        clock: gpui::SharedString,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let k = native_colors(cx);
@@ -420,7 +469,7 @@ impl TimelineView {
                 format!("v2-decision-{}", message.id).into(),
             ))
             .px(space::S8)
-            .child(Self::system_row(Some(mark), line, message.created_at, cx))
+            .child(Self::system_row(Some(mark), line, clock, cx))
             .when_some(see, |el, q| {
                 el.tooltip(move |window, cx| {
                     gpui_component::tooltip::Tooltip::new(c::SEE_QUESTION).build(window, cx)
@@ -434,10 +483,11 @@ impl TimelineView {
 
     #[allow(clippy::too_many_arguments)]
     fn v2_done_card(
-        &self,
+        &mut self,
         message: &Message,
         key: &str,
         author: Option<&Member>,
+        clock: gpui::SharedString,
         title: String,
         rest: String,
         mut proof: Vec<Proof>,
@@ -459,16 +509,20 @@ impl TimelineView {
                 },
             );
         }
+        let topic_artifacts = (!message.artifact_refs.is_empty()
+            || proof.iter().any(|x| matches!(x, Proof::Artifact { .. })))
+        .then(|| p.artifacts(&message.group_id, &message.topic_id));
         for r in &message.artifact_refs {
             if !proof
                 .iter()
                 .any(|x| matches!(x, Proof::Artifact { artifact_id, .. } if *artifact_id == r.artifact_id))
             {
-                let title = p
-                    .artifacts(&message.group_id, &message.topic_id)
-                    .into_iter()
+                let title = topic_artifacts
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
                     .find(|a| a.id == r.artifact_id)
-                    .map(|a| a.title)
+                    .map(|a| a.title.clone())
                     .unwrap_or_default();
                 proof.push(Proof::Artifact {
                     artifact_id: r.artifact_id.clone(),
@@ -599,9 +653,10 @@ impl TimelineView {
             else {
                 continue;
             };
-            let listed = p
-                .artifacts(&message.group_id, &message.topic_id)
-                .into_iter()
+            let listed = topic_artifacts
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
                 .find(|a| a.id == *artifact_id);
             let in_pane = crate::views::artifacts::host::version_in_pane(
                 artifact_id,
@@ -662,11 +717,12 @@ impl TimelineView {
         }
 
         let body = (!rest.is_empty()).then(|| {
-            markdown::message_body(
-                ElementId::Name(format!("v2-done-body-{key}").into()),
-                rest.clone(),
-                &markdown::mention_targets(&self.members, self.me.as_deref()),
-            )
+            let slot = format!("done:{key}");
+            let targets = self.mention_targets.clone();
+            markdown::message_body_stateful(rest, &targets, false, None, None, |source| {
+                self.body_state_for(&slot, key, source, cx)
+            })
+            .0
             .w_full()
             .text_color(n.label)
         });
@@ -739,9 +795,9 @@ impl TimelineView {
                     .flex()
                     .flex_col()
                     .gap(space::S6)
-                    .child(self.v2_meta(author, message.created_at, cx))
+                    .child(self.v2_meta_clock(author, clock, false, cx))
                     .child(card);
-                self.quote_on_double_click(text, message, cx)
+                self.quote_on_double_click(text, key, cx)
             })
             .into_any_element()
     }
@@ -923,5 +979,291 @@ mod tests {
         );
         assert_eq!(result_parts("收到，先复现。"), None);
         assert_eq!(result_parts("**半截"), None);
+    }
+
+    #[gpui::test]
+    fn core_provider_v2_topic_page_scrolls_and_hovers_cleanly(cx: &mut gpui::TestAppContext) {
+        use chat_core::proto::{Event, EventData, MessageCreatedData};
+        use gpui::{AppContext as _, VisualTestContext};
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::app::bind_view_keys(cx);
+            crate::views::settings::prefs::stop_saving();
+        });
+        let root = std::env::temp_dir().join(format!("v2-scroll-test-{}", std::process::id()));
+        let now = chrono::Utc::now().timestamp_millis() as u64;
+        let core = crate::provider::seeded::seeded(&root, now);
+        // Append 120 realistic Markdown messages (tables, code fences, mentions, bold results)
+        // directly into the SQLite store of the seeded `CoreProvider`.
+        let client = core.client().expect("seeded client");
+        let mut events = Vec::with_capacity(120);
+        for i in 0..120u64 {
+            let seq = 16 + i;
+            let author = if i % 3 == 0 {
+                crate::provider::seeded::ME
+            } else {
+                crate::provider::seeded::FORGE
+            };
+            let body = match i % 4 {
+                0 => format!("@Joye 第 {i} 轮检查结果：**通过**，继续观察滚动帧耗时。"),
+                1 => format!(
+                    "| 指标 | 轮次 {i} | 状态 |\n| - | -: | - |\n| p95 | 4.2ms | 正常 |\n| SQLite | 0 | 命中 |"
+                ),
+                2 => format!("```rust\nfn step_{i}() -> usize {{ {i} }}\n```"),
+                _ => format!("**阶段汇报 {i}**\n\n已完成缓存校验。"),
+            };
+            let msg: chat_core::proto::Message = serde_json::from_value(serde_json::json!({
+                "id": format!("01SEEDPERF{i:04}"),
+                "clientMsgId": format!("c-perf-{i}"),
+                "groupId": crate::provider::seeded::GROUP,
+                "topicId": crate::provider::seeded::TOPIC,
+                "authorId": author,
+                "body": body,
+                "mentions": [],
+                "createdSeq": seq,
+                "createdAt": now + i * 1_000,
+            }))
+            .unwrap();
+            events.push(Event {
+                seq,
+                group_id: crate::provider::seeded::GROUP.into(),
+                at: now + i * 1_000,
+                actor_id: author.into(),
+                data: EventData::MessageCreated(Box::new(MessageCreatedData { message: msg })),
+            });
+        }
+        client
+            .store()
+            .apply_events(crate::provider::seeded::GROUP, &events)
+            .expect("bulk events");
+
+        let tl_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let keep = tl_slot.clone();
+        let provider: std::sync::Arc<dyn crate::data::ChatProvider> = core.clone();
+        let window = cx
+            .update(|cx| {
+                let services = crate::app::Services::new(provider, cx);
+                services.nav.update(cx, |nav, cx| {
+                    nav.open_topic(
+                        crate::provider::seeded::GROUP.into(),
+                        crate::provider::seeded::TOPIC.into(),
+                        cx,
+                    )
+                });
+                cx.open_window(Default::default(), move |window, cx| {
+                    let timeline = cx.new(|cx| TimelineView::new(services.clone(), cx));
+                    let composer = cx.new(|cx| {
+                        crate::views::composer::ComposerView::new(services.clone(), window, cx)
+                    });
+                    *keep.borrow_mut() = Some(timeline.clone());
+                    let page = cx.new(|cx| {
+                        crate::views::topic_page::TopicPage::new(services, timeline, composer, cx)
+                    });
+                    cx.new(|cx| gpui_base::Root::new(page, window, cx))
+                })
+            })
+            .expect("window opens");
+
+        let vcx = &mut VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+        let timeline = tl_slot.borrow().clone().expect("timeline");
+        let count = timeline.read_with(vcx, |t, _| t.message_count());
+        assert!(count >= 100, "loaded messages in v2 window: {count}");
+
+        // Capture retained `TextViewState` entity id of a tail row before scrolling away.
+        let tail_state_before =
+            timeline.read_with(vcx, |t, _| t.body_states.entity_id("c-perf-118"));
+        assert!(
+            tail_state_before.is_some(),
+            "tail message body has a retained TextViewState"
+        );
+
+        // Scroll up through the messages (including growing the window) and back down.
+        for _ in 0..8 {
+            vcx.update(|_, cx| {
+                timeline.update(cx, |t, cx| t.selftest_scroll_up(px(480.), cx));
+            });
+            vcx.run_until_parked();
+        }
+        let grown = timeline.read_with(vcx, |t, _| t.message_count());
+        assert!(grown > 100, "scrolling up grew the window: {grown}");
+
+        for _ in 0..8 {
+            vcx.update(|_, cx| {
+                timeline.update(cx, |t, cx| t.selftest_scroll_up(px(-480.), cx));
+            });
+            vcx.run_until_parked();
+        }
+        let tail_state_after =
+            timeline.read_with(vcx, |t, _| t.body_states.entity_id("c-perf-118"));
+        assert_eq!(
+            tail_state_before, tail_state_after,
+            "scrolling offscreen and back reuses the exact TextViewState entity"
+        );
+
+        // Live edit of a bot message into a routed `@Joye` line updates `row_meta.v2_special`
+        // immediately without leaving stale `row_meta_cache` state.
+        let routed_edit = Event {
+            seq: 136,
+            group_id: crate::provider::seeded::GROUP.into(),
+            at: now + 125_000,
+            actor_id: crate::provider::seeded::FORGE.into(),
+            data: EventData::MessageUpdated(chat_core::proto::MessageUpdatedData {
+                message_id: "01SEEDPERF0118".into(),
+                body: "转给 @Joye。".into(),
+                edited_at: now + 125_000,
+                streaming: false,
+                ..Default::default()
+            }),
+        };
+        client
+            .store()
+            .apply_events(crate::provider::seeded::GROUP, &[routed_edit])
+            .expect("edit event");
+        vcx.update(|_, cx| {
+            timeline.update(cx, |t, cx| {
+                t.refresh(cx);
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        timeline.read_with(vcx, |t, _| {
+            let ix = t
+                .messages
+                .iter()
+                .position(|m| m.id == "01SEEDPERF0118")
+                .expect("edited row present");
+            assert!(
+                matches!(t.row_meta[ix].v2_special, Some(Special::Routed(_))),
+                "live edit updated row_meta.v2_special: {:?}",
+                t.row_meta[ix].v2_special
+            );
+            assert_eq!(t.v2_special(&t.messages[ix]), t.row_meta[ix].v2_special);
+        });
+
+        // A bot result message posted while its run is still Running starts with `v2_special = None`,
+        // then promotes to `Some(Special::Done { .. })` when `RunEnded` lands without editing the body.
+        let result_at = now + 130_000;
+        let run_id = "run-promote-done";
+        let result_msg_id = "01SEEDRUNRES";
+        let mut result_msg = chat_core::proto::Message {
+            id: result_msg_id.into(),
+            client_msg_id: "c-run-res".into(),
+            group_id: crate::provider::seeded::GROUP.into(),
+            topic_id: crate::provider::seeded::TOPIC.into(),
+            author_id: crate::provider::seeded::FORGE.into(),
+            body: "**完成优化**\n滚动与缓存验证全部通过。".into(),
+            mentions: Vec::new(),
+            created_seq: 137,
+            created_at: result_at,
+            ..Default::default()
+        };
+        result_msg.created_at = result_at;
+        let run_running: chat_core::proto::BotRun = serde_json::from_value(serde_json::json!({
+            "id": run_id,
+            "botId": crate::provider::seeded::FORGE,
+            "groupId": crate::provider::seeded::GROUP,
+            "topicId": crate::provider::seeded::TOPIC,
+            "status": "running",
+            "createdAt": result_at,
+            "updatedAt": result_at
+        }))
+        .expect("running BotRun");
+        client
+            .store()
+            .apply_events(
+                crate::provider::seeded::GROUP,
+                &[
+                    Event {
+                        seq: 137,
+                        group_id: crate::provider::seeded::GROUP.into(),
+                        at: result_at,
+                        actor_id: crate::provider::seeded::FORGE.into(),
+                        data: EventData::MessageCreated(Box::new(
+                            chat_core::proto::MessageCreatedData {
+                                message: result_msg,
+                            },
+                        )),
+                    },
+                    Event {
+                        seq: 138,
+                        group_id: crate::provider::seeded::GROUP.into(),
+                        at: result_at,
+                        actor_id: crate::provider::seeded::FORGE.into(),
+                        data: EventData::RunUpdated(chat_core::proto::RunUpdatedData {
+                            run: run_running,
+                        }),
+                    },
+                ],
+            )
+            .expect("running result events");
+        vcx.update(|_, cx| {
+            timeline.update(cx, |t, cx| {
+                t.refresh(cx);
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        timeline.read_with(vcx, |t, _| {
+            let ix = t
+                .messages
+                .iter()
+                .position(|m| m.id == result_msg_id)
+                .expect("result message present");
+            assert!(
+                t.row_meta[ix].v2_special.is_none(),
+                "still running: {:?}",
+                t.row_meta[ix].v2_special
+            );
+        });
+        let run_done: chat_core::proto::BotRun = serde_json::from_value(serde_json::json!({
+            "id": run_id,
+            "botId": crate::provider::seeded::FORGE,
+            "groupId": crate::provider::seeded::GROUP,
+            "topicId": crate::provider::seeded::TOPIC,
+            "status": "done",
+            "resultMessageId": result_msg_id,
+            "createdAt": result_at,
+            "updatedAt": result_at + 1000,
+            "endedAt": result_at + 1000
+        }))
+        .expect("done BotRun");
+        client
+            .store()
+            .apply_events(
+                crate::provider::seeded::GROUP,
+                &[Event {
+                    seq: 139,
+                    group_id: crate::provider::seeded::GROUP.into(),
+                    at: result_at + 1000,
+                    actor_id: crate::provider::seeded::FORGE.into(),
+                    data: EventData::RunUpdated(chat_core::proto::RunUpdatedData { run: run_done }),
+                }],
+            )
+            .expect("run ended event");
+        vcx.update(|_, cx| {
+            timeline.update(cx, |t, cx| {
+                t.refresh(cx);
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        timeline.read_with(vcx, |t, _| {
+            let ix = t
+                .messages
+                .iter()
+                .position(|m| m.id == result_msg_id)
+                .expect("result message present");
+            assert!(
+                matches!(t.row_meta[ix].v2_special, Some(Special::Done { .. })),
+                "RunEnded must promote row_meta.v2_special to Done: {:?}",
+                t.row_meta[ix].v2_special
+            );
+            assert_eq!(t.v2_special(&t.messages[ix]), t.row_meta[ix].v2_special);
+        });
+
+        core.sign_out_local_for_selftest();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

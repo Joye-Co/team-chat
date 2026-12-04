@@ -1,6 +1,6 @@
 {
   "kind": "UpdateMachineRequest",
   "valid": false,
-  "description": "name, owner or parallelRuns is required",
+  "description": "name, owner, parallelRuns or note is required",
   "value": {}
 }

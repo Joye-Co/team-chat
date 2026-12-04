@@ -12,19 +12,19 @@ use gpui::{
 };
 use gpui_component::{
     WindowExt as _,
-    input::{InputEvent, InputState, NumberInput},
+    input::{InputEvent, InputState, NumberInput, TextareaState},
     menu::{PopupMenu, PopupMenuItem},
 };
 
 use super::widgets::{self, Status, answer};
-use crate::views::nav::dialogs::{sheet_form, sheet_form_row};
+use crate::views::nav::dialogs::{sheet_form, sheet_form_row, sheet_form_row_top};
 use crate::{
     app::Services,
     copy::{common, fill, settings as s},
     data::{AdminError, MachineInfo, Member, Ownership, PersonalBot},
     ui::native::{
-        AlertLayout, NativeSwitch, NativeTextField, NativeType as _, PushSize, PushStyle,
-        SheetLayout, SheetWidth, alert_button, disabled_push, native_colors,
+        AlertLayout, NativeSwitch, NativeTextArea, NativeTextField, NativeType as _, PushSize,
+        PushStyle, SheetLayout, SheetWidth, alert_button, disabled_push, native_colors,
         page::{AlertKind, page_alert},
         push_button,
         sheet::sheet_status_error,
@@ -93,6 +93,9 @@ pub fn menu_items(
     if may.rename {
         menu = menu.item(item(s::MACHINE_RENAME, |sv, m, a, w, cx| {
             open_rename(sv, m, a, w, cx);
+        }));
+        menu = menu.item(item(s::MACHINE_NOTE_MENU, |sv, m, a, w, cx| {
+            open_note(sv, m, a, w, cx);
         }));
         menu = menu.item(item(s::MACHINE_PARALLEL, |sv, m, a, w, cx| {
             open_parallel(sv, m, a, w, cx);
@@ -476,6 +479,183 @@ pub fn open_rename(
                 name.update(cx, |state, cx| state.select_all(window, cx));
             }
             dialog.child(shown.clone())
+        },
+    );
+    form
+}
+
+// --- 用途说明… ---
+
+/// Max characters of a machine's note (`MAX_MACHINE_NOTE_CHARS`).
+pub const MAX_MACHINE_NOTE: usize = chat_core::proto::bots::MAX_MACHINE_NOTE_CHARS;
+
+pub struct NoteForm {
+    services: Services,
+    id: String,
+    name: String,
+    before: String,
+    note: Entity<TextareaState>,
+    status: Status,
+    after: After,
+    _sub: gpui::Subscription,
+}
+
+impl NoteForm {
+    fn normalized(text: &str) -> String {
+        text.trim().to_string()
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.status.busy() {
+            return;
+        }
+        let note = Self::normalized(&self.note.read(cx).value());
+        if note == self.before {
+            window.close_dialog(cx);
+            return;
+        }
+        if let Err(e) = widgets::check_len(&note, MAX_MACHINE_NOTE) {
+            self.status = Status::Failed(e.into());
+            cx.notify();
+            return;
+        }
+        let payload = (!note.is_empty()).then_some(note);
+        let reply = self.services.provider.set_machine_note(&self.id, payload);
+        self.status = Status::Busy(s::SAVING.into());
+        cx.notify();
+        let handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let result = answer(reply).await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(_) => {
+                    this.status = Status::Idle;
+                    let after = this.after.clone();
+                    let _ = handle.update(cx, |_, window, cx| window.close_dialog(cx));
+                    after(Ok(()), cx);
+                }
+                Err(e) => {
+                    this.status = Status::from_error(e);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+}
+
+impl Render for NoteForm {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let busy = self.status.busy();
+        let typed = Self::normalized(&self.note.read(cx).value());
+        let problem = widgets::check_len(&typed, MAX_MACHINE_NOTE).err();
+        let off = busy || typed == self.before || problem.is_some();
+        let save = cx.entity();
+        let status = match (&problem, &self.status) {
+            (Some(p), _) => Some(sheet_status_error(p.clone(), cx)),
+            (None, Status::Failed(t)) => Some(sheet_status_error(
+                format!("{}：{t}", s::MACHINE_ACTION_FAILED),
+                cx,
+            )),
+            _ => None,
+        };
+        SheetLayout::new(fill(s::MACHINE_NOTE_TITLE, &[("name", &self.name)]))
+            .explanation(s::MACHINE_NOTE_HINT)
+            .body(
+                sheet_form().child(sheet_form_row_top(
+                    s::MACHINE_NOTE_LABEL,
+                    NativeTextArea::new("machine-note", &self.note)
+                        .rows(4)
+                        .error(problem.is_some()),
+                    cx,
+                )),
+            )
+            .when_some(status, |l, st| l.status(st))
+            .buttons([
+                push_button(
+                    "machine-note-cancel",
+                    common::CANCEL,
+                    PushStyle::Outline,
+                    PushSize::Regular,
+                    cx,
+                )
+                .on_click(|_, window, cx| window.close_dialog(cx)),
+                disabled_push(
+                    push_button(
+                        "machine-note-save",
+                        common::SAVE,
+                        PushStyle::Default,
+                        PushSize::Regular,
+                        cx,
+                    ),
+                    off,
+                    cx,
+                )
+                .loading(busy)
+                .on_click(move |_, window, cx| save.update(cx, |f, cx| f.submit(window, cx))),
+            ])
+    }
+}
+
+/// 用途说明…: a sheet with a multi-line note (`MAX_MACHINE_NOTE` chars), saved via `PATCH /v1/machines/:id`.
+pub fn open_note(
+    services: Services,
+    m: &MachineInfo,
+    after: After,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<NoteForm> {
+    let (id, name) = (m.id.clone(), m.name.clone());
+    let before = NoteForm::normalized(m.note.as_deref().unwrap_or_default());
+    let form = cx.new(|cx| {
+        let init = before.clone();
+        let note = cx.new(|cx| {
+            let mut st = TextareaState::new(window, cx).placeholder(s::MACHINE_NOTE_PLACEHOLDER);
+            st.set_value(init, window, cx);
+            st
+        });
+        let sub = cx.subscribe_in(
+            &note,
+            window,
+            |_: &mut NoteForm, _, e: &InputEvent, _, cx| {
+                if matches!(e, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        NoteForm {
+            services,
+            id,
+            name,
+            before,
+            note,
+            status: Status::Idle,
+            after,
+            _sub: sub,
+        }
+    });
+    let shown = form.clone();
+    let first = std::cell::Cell::new(true);
+    widgets::open_sheet(
+        window,
+        cx,
+        SheetWidth::Form,
+        px(420.),
+        move |dialog, window, cx| {
+            if first.replace(false) {
+                shown
+                    .read(cx)
+                    .note
+                    .read(cx)
+                    .focus_handle(cx)
+                    .focus(window, cx);
+            }
+            let ok = shown.clone();
+            dialog
+                .on_ok(move |_, window, cx| {
+                    ok.update(cx, |f, cx| f.submit(window, cx));
+                    false
+                })
+                .child(shown.clone())
         },
     );
     form

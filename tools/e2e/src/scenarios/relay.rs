@@ -50,6 +50,7 @@ async fn run(c: &mut Ctx) -> Result<()> {
             name: h.name("relay-mac"),
             labels: Some(vec![label.clone()]),
             personal: None,
+            note: None,
         })
         .await
         .context("create machine")?;

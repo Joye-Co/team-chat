@@ -1285,10 +1285,55 @@ pub struct RunnerSetup {
     pub base_branch: Option<String>,
     /// The one computer that runs this member (1.2.2); `None` = any computer with the labels.
     pub machine_id: Option<String>,
+    /// Machine pool that runs this member (1.4.0); empty = none (fall back to `machine_id` or labels).
+    pub machine_ids: Vec<String>,
     /// The model id the CLI runs; `None` = the CLI's default.
     pub model: Option<String>,
     /// 思考强度 as the CLI spells it; `None` = the CLI's default.
     pub effort: Option<String>,
+}
+
+impl RunnerSetup {
+    /// Canonicalize selected computer IDs into `(machine_id, machine_ids)`:
+    /// 0 -> `(None, [])`, 1 -> `(Some(id), [])`, 2+ -> `(None, ids)` (trimmed, deduped, capped at 32).
+    pub fn canonical_machines(
+        ids: impl IntoIterator<Item = String>,
+    ) -> (Option<String>, Vec<String>) {
+        let mut clean = Vec::new();
+        for raw in ids {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || clean.iter().any(|existing| existing == trimmed) {
+                continue;
+            }
+            clean.push(trimmed.to_string());
+            if clean.len() >= chat_core::proto::bots::MAX_RUNNER_MACHINE_IDS {
+                break;
+            }
+        }
+        match clean.len() {
+            0 => (None, Vec::new()),
+            1 => (clean.into_iter().next(), Vec::new()),
+            _ => (None, clean),
+        }
+    }
+
+    /// Effective selected computer IDs: `machine_ids` when non-empty, else `[machine_id]` when set.
+    pub fn selected_machines(&self) -> Vec<String> {
+        if !self.machine_ids.is_empty() {
+            self.machine_ids.clone()
+        } else if let Some(id) = &self.machine_id {
+            vec![id.clone()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Store `ids` canonically across `machine_id` and `machine_ids`.
+    pub fn set_selected_machines(&mut self, ids: impl IntoIterator<Item = String>) {
+        let (single, pool) = Self::canonical_machines(ids);
+        self.machine_id = single;
+        self.machine_ids = pool;
+    }
 }
 
 /// What a save of the AI member edit sheet changes; a `None` field stays as it is.
@@ -1350,6 +1395,14 @@ pub struct MachineInfo {
     /// server tells admins and the computer's owner only, and a host-mode computer only when
     /// signed in).
     pub github: Option<MachineGithub>,
+    /// Operating system reported by the daemon ("macos", "linux", "windows", ...).
+    pub os: Option<String>,
+    /// Whether runs execute inside isolated VMs ("takeover-isolated" / "homes" feature or "vm" label).
+    pub is_vm: bool,
+    /// Host capabilities reported by the daemon (e.g. "sudo", "docker").
+    pub capabilities: Vec<String>,
+    /// Owner note describing what the computer is for / good at (max 300 chars).
+    pub note: Option<String>,
 }
 
 /// Usable (design-github-identity.zh.md §3.6): the GitHub sign-in a computer reports.
@@ -1680,6 +1733,21 @@ pub trait ChatProvider: Send + Sync + 'static {
     /// The newest `limit` messages of a topic (more if older pages were
     /// loaded), oldest first, including my pending messages.
     fn messages(&self, group_id: &str, topic_id: &str, limit: usize) -> MessageWindow;
+    /// Timestamp (`created_at`) of the newest server-acked message (`created_seq > 0`)
+    /// in `topic_id` at or before `at` (`None` = any timestamp).
+    fn latest_message_at_or_before(
+        &self,
+        group_id: &str,
+        topic_id: &str,
+        at: Option<Millis>,
+    ) -> Option<Millis> {
+        self.messages(group_id, topic_id, 200)
+            .messages
+            .iter()
+            .filter(|m| m.created_seq > 0 && at.is_none_or(|at| m.created_at <= at))
+            .map(|m| m.created_at)
+            .max()
+    }
     /// Starts loading the page before the oldest message in the window.
     /// Emits `Change::Messages` when it arrives.
     fn load_older(&self, group_id: &str, topic_id: &str);
@@ -1952,6 +2020,73 @@ pub trait ChatProvider: Send + Sync + 'static {
     fn runs(&self, _group_id: &str, _topic_id: &str) -> Vec<BotRunSummary> {
         Vec::new()
     }
+    /// Newest run status per bot for every non-`Done` topic across visible groups.
+    fn all_newest_run_statuses(
+        &self,
+    ) -> std::collections::HashMap<(GroupId, TopicId), std::collections::HashMap<MemberId, RunStatus>>
+    {
+        let mut out = std::collections::HashMap::new();
+        for g in self.groups() {
+            for t in self.topics(&g.id) {
+                if t.status == TopicStatus::Done {
+                    continue;
+                }
+                let mut newest = std::collections::HashMap::new();
+                for r in self.runs(&g.id, &t.id) {
+                    newest.entry(r.bot_id).or_insert(r.status);
+                }
+                if !newest.is_empty() {
+                    out.insert((g.id.clone(), t.id), newest);
+                }
+            }
+        }
+        out
+    }
+    /// Streaming authors (within `streaming_tail` newest messages) and unanswered v1
+    /// ask/draft card authors (within `ask_tail` newest messages) for `topic_id`.
+    fn topic_bot_signals(
+        &self,
+        group_id: &str,
+        topic_id: &str,
+        streaming_tail: usize,
+        ask_tail: usize,
+    ) -> (
+        std::collections::HashSet<MemberId>,
+        std::collections::HashSet<MemberId>,
+    ) {
+        let limit = streaming_tail.max(ask_tail);
+        if limit == 0 {
+            return Default::default();
+        }
+        let window = self.messages(group_id, topic_id, limit);
+        let tail_start = window.messages.len().saturating_sub(streaming_tail);
+        let streaming = window.messages[tail_start..]
+            .iter()
+            .filter(|m| m.streaming && m.deleted_at.is_none())
+            .map(|m| m.author_id.clone())
+            .collect();
+        let asks = if ask_tail == 0 {
+            Default::default()
+        } else {
+            let ask_start = window.messages.len().saturating_sub(ask_tail);
+            window.messages[ask_start..]
+                .iter()
+                .filter(|m| m.deleted_at.is_none())
+                .filter(|m| {
+                    self.card(group_id, &m.id).is_some_and(|card| {
+                        crate::views::cards::waits_for_viewer(&card)
+                            && card.actions.as_ref().is_some_and(|a| !a.is_empty())
+                            && !self
+                                .card_presses(group_id, &m.id)
+                                .iter()
+                                .any(|p| p.actor_id != m.author_id)
+                    })
+                })
+                .map(|m| m.author_id.clone())
+                .collect()
+        };
+        (streaming, asks)
+    }
     /// The steps of a run loaded so far. Empty until [`ChatProvider::follow_run`].
     fn run_process(&self, _run_id: &str) -> RunProcess {
         RunProcess::default()
@@ -2208,6 +2343,14 @@ pub trait ChatProvider: Send + Sync + 'static {
     }
     /// Usable: renames a computer (a team one: admins; my own: me).
     fn rename_machine(&self, _machine_id: &str, _name: String) -> AdminReply<MachineInfo> {
+        reply_now(Err(AdminError::Unsupported))
+    }
+    /// Usable: updates a computer's note (`PATCH /v1/machines/:id`; `None` clears it).
+    fn set_machine_note(
+        &self,
+        _machine_id: &str,
+        _note: Option<String>,
+    ) -> AdminReply<MachineInfo> {
         reply_now(Err(AdminError::Unsupported))
     }
     /// How many tasks the computer does at once (`None`: its own config's number); whoever may

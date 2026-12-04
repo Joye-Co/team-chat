@@ -13,8 +13,8 @@ use super::{MAX_HEIGHT, MIN_HEIGHT};
 
 /// How long the window takes to reach a pane's height.
 const RESIZE: std::time::Duration = crate::theme::motion::SLOW;
-/// One step of that resize (120 Hz).
-const FRAME: std::time::Duration = std::time::Duration::from_micros(8_333);
+/// Fallback step interval if the window is offscreen and vsync callbacks pause.
+const FALLBACK_FRAME: std::time::Duration = std::time::Duration::from_millis(16);
 
 thread_local! {
     /// The window height the open sheet needs (0 when none was asked for).
@@ -67,7 +67,16 @@ impl Fit {
             .round();
         let now = f32::from(window.viewport_size().height);
         let first = !self.fitted.get();
-        if !first && ((target - now).abs() < 1. || (target - self.applied.get()).abs() < 1.) {
+        if !first && (target - now).abs() < 1. {
+            // Cancel any in-flight resize animation that has not applied its first step yet.
+            self.generation.set(self.generation.get() + 1);
+            self.applied.set(target);
+            if self.resizing.replace(false) {
+                window.refresh();
+            }
+            return;
+        }
+        if !first && (target - self.applied.get()).abs() < 1. {
             return;
         }
         self.applied.set(target);
@@ -87,43 +96,96 @@ impl Fit {
                 return;
             };
             if animate {
-                // One smooth resize driven here, frame by frame, on the out
-                // curve: AppKit's own animated `setFrame` runs ahead of
-                // GPUI's redraws, so the pane jumped and settled in steps.
-                let from = f32::from(now);
-                let started = std::time::Instant::now();
-                let dur = RESIZE.as_secs_f32();
-                loop {
-                    if generation.get() != run {
-                        return;
-                    }
-                    let t = (started.elapsed().as_secs_f32() / dur).min(1.);
-                    let eased = 1. - (1. - t).powi(3);
-                    let h = (from + (target - from) * eased).round();
-                    let Ok(cur) = handle.update(cx, |_, window, _| window.viewport_size().height)
-                    else {
-                        return;
-                    };
-                    set_height(ns_window, cur, px(h), false, false);
-                    if t >= 1. {
-                        break;
-                    }
-                    cx.background_executor().timer(FRAME).await;
-                }
+                // Step once per GPUI display frame on the out curve. Pass `display: false`
+                // so AppKit updates the NSView/Metal drawable size and schedules GPUI's next
+                // CVDisplayLink draw without synchronously entering `displayLayer:` (which
+                // flips `presentsWithTransaction` and stalls on WindowServer mid-frame).
+                step_animated(
+                    handle,
+                    StepSpec {
+                        generation: generation.clone(),
+                        run,
+                        from: f32::from(now),
+                        target,
+                        dur: RESIZE,
+                    },
+                    cx,
+                    move |cur, h| set_height(ns_window, cur, px(h), false, false, false),
+                )
+                .await;
             } else {
-                set_height(ns_window, now, px(target), false, first);
+                set_height(ns_window, now, px(target), first, false, first);
                 // The window was transparent until it had its own height, so it
                 // never shows the opening size and then jumps (the flicker).
                 if first {
                     reveal(ns_window);
                 }
             }
-            // A screen too short for the height leaves the frame as it was,
-            // and nothing else would draw the page again.
-            resizing.set(false);
-            let _ = handle.update(cx, |_, window, _| window.refresh());
+            if generation.get() == run {
+                // A screen too short for the height leaves the frame as it was,
+                // and nothing else would draw the page again.
+                resizing.set(false);
+                let _ = handle.update(cx, |_, window, _| window.refresh());
+            }
         })
         .detach();
+    }
+}
+
+struct StepSpec {
+    generation: std::rc::Rc<Cell<u64>>,
+    run: u64,
+    from: f32,
+    target: f32,
+    dur: std::time::Duration,
+}
+
+/// Steps an animated height transition once per `Window::on_next_frame` (falling
+/// back to [`FALLBACK_FRAME`] when vsync callbacks pause offscreen) until `dur`
+/// elapses or `generation` advances. Never calls `window.request_animation_frame()`
+/// outside `render` (which would panic via `Window::current_view`).
+async fn step_animated(
+    handle: AnyWindowHandle,
+    spec: StepSpec,
+    cx: &mut gpui::AsyncApp,
+    mut apply: impl FnMut(Pixels, f32),
+) {
+    let started = std::time::Instant::now();
+    let dur_s = spec.dur.as_secs_f32().max(0.001);
+    loop {
+        let (tx, rx) = futures::channel::oneshot::channel::<()>();
+        if handle
+            .update(cx, |_, window, _| {
+                window.on_next_frame(move |_, _| {
+                    let _ = tx.send(());
+                });
+            })
+            .is_err()
+        {
+            return;
+        }
+        futures::select_biased! {
+            _ = futures::FutureExt::fuse(rx) => {}
+            _ = futures::FutureExt::fuse(cx.background_executor().timer(FALLBACK_FRAME)) => {}
+        }
+        if spec.generation.get() != spec.run {
+            return;
+        }
+        let t = (started.elapsed().as_secs_f32() / dur_s).min(1.);
+        let done = t >= 1.;
+        let eased = 1. - (1. - t).powi(3);
+        let h = if done {
+            spec.target
+        } else {
+            (spec.from + (spec.target - spec.from) * eased).round()
+        };
+        let Ok(cur) = handle.update(cx, |_, window, _| window.viewport_size().height) else {
+            return;
+        };
+        apply(cur, h);
+        if done {
+            return;
+        }
     }
 }
 
@@ -133,7 +195,14 @@ impl Fit {
 /// bottom moves up, one taller than the screen gets the screen's height. The
 /// `first` height centers the window on the screen instead.
 #[cfg(target_os = "macos")]
-fn set_height(ns_window: NsWindow, now: Pixels, height: Pixels, animate: bool, first: bool) {
+fn set_height(
+    ns_window: NsWindow,
+    now: Pixels,
+    height: Pixels,
+    display: bool,
+    animate: bool,
+    first: bool,
+) {
     use objc2::{msg_send, runtime::AnyObject};
     use objc2_foundation::{NSPoint, NSRect, NSSize};
 
@@ -166,7 +235,7 @@ fn set_height(ns_window: NsWindow, now: Pixels, height: Pixels, animate: bool, f
         {
             return;
         }
-        let _: () = msg_send![ns_window, setFrame: next, display: true, animate: animate];
+        let _: () = msg_send![ns_window, setFrame: next, display: display, animate: animate];
     }
 }
 
@@ -202,7 +271,14 @@ fn fit_span(frame: Span, work: Span, delta: i32, first: bool) -> Span {
 /// Windows: the window's rectangle changes with its top edge fixed (`animate` is unused:
 /// the app steps the height itself).
 #[cfg(target_os = "windows")]
-fn set_height(hwnd: NsWindow, now: Pixels, height: Pixels, _animate: bool, first: bool) {
+fn set_height(
+    hwnd: NsWindow,
+    now: Pixels,
+    height: Pixels,
+    _display: bool,
+    _animate: bool,
+    first: bool,
+) {
     use windows::Win32::{
         Foundation::{HWND, RECT},
         Graphics::Gdi::{
@@ -264,7 +340,7 @@ fn set_height(hwnd: NsWindow, now: Pixels, height: Pixels, _animate: bool, first
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn set_height(_: NsWindow, _: Pixels, _: Pixels, _: bool, _: bool) {}
+fn set_height(_: NsWindow, _: Pixels, _: Pixels, _: bool, _: bool, _: bool) {}
 
 /// Keeps a new window transparent until its first height is set.
 #[cfg(target_os = "macos")]
@@ -573,5 +649,140 @@ mod tests {
             height: 300,
         };
         assert_eq!(fit_span(high, work, 0, false).top, 40);
+    }
+
+    #[gpui::test]
+    fn animated_step_loop_runs_outside_render_without_panicking_and_converges(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{AppContext as _, IntoElement, Render, VisualTestContext, div};
+        use std::{
+            cell::{Cell, RefCell},
+            rc::Rc,
+            time::Duration,
+        };
+
+        struct Dummy;
+        impl Render for Dummy {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                div()
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let window = cx.add_window(|window, cx| {
+            let inner = cx.new(|_| Dummy);
+            gpui_base::Root::new(inner, window, cx)
+        });
+        let handle: gpui::AnyWindowHandle = window.into();
+        let generation = Rc::new(Cell::new(1u64));
+        let steps: Rc<RefCell<Vec<f32>>> = Rc::default();
+        let recorded = steps.clone();
+        let gen_for_task = generation.clone();
+        cx.update(|cx| {
+            cx.spawn(async move |cx| {
+                super::step_animated(
+                    handle,
+                    super::StepSpec {
+                        generation: gen_for_task,
+                        run: 1,
+                        from: 320.,
+                        target: 560.,
+                        dur: Duration::from_millis(24),
+                    },
+                    cx,
+                    move |_, h| recorded.borrow_mut().push(h),
+                )
+                .await;
+            })
+            .detach();
+        });
+
+        let vcx = &mut VisualTestContext::from_window(handle, cx);
+        for _ in 0..8 {
+            vcx.update(|window, cx| {
+                let _ = window.simulate_next_frame(cx);
+            });
+            vcx.background_executor
+                .advance_clock(Duration::from_millis(8));
+            std::thread::sleep(Duration::from_millis(5));
+            vcx.run_until_parked();
+            if steps.borrow().last().copied() == Some(560.) {
+                break;
+            }
+        }
+        let history = steps.borrow().clone();
+        assert!(!history.is_empty(), "animated loop produced frame steps");
+        assert_eq!(
+            history.last().copied(),
+            Some(560.),
+            "converged to target: {history:?}"
+        );
+        for pair in history.windows(2) {
+            assert!(pair[1] >= pair[0], "monotonic easing: {history:?}");
+        }
+    }
+
+    #[gpui::test]
+    fn returning_to_current_height_cancels_inflight_resize_generation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{AppContext as _, IntoElement, Render, VisualTestContext, div};
+
+        struct Dummy;
+        impl Render for Dummy {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                div()
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let window = cx
+            .update(|cx| {
+                let bounds =
+                    gpui::Bounds::centered(None, gpui::size(gpui::px(560.), gpui::px(560.)), cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    |window, cx| {
+                        let inner = cx.new(|_| Dummy);
+                        cx.new(|cx| gpui_base::Root::new(inner, window, cx))
+                    },
+                )
+            })
+            .expect("open 560x560 test window");
+        let handle: gpui::AnyWindowHandle = window.into();
+        let vcx = &mut VisualTestContext::from_window(handle, cx);
+        let fit = super::Fit::default();
+        vcx.update(|window, cx| {
+            let now_px = f32::from(window.viewport_size().height).round();
+            assert!(
+                now_px >= f32::from(super::MIN_HEIGHT) && now_px <= f32::from(super::MAX_HEIGHT),
+                "test viewport height {now_px} must be within MIN..=MAX"
+            );
+            fit.fitted.set(true);
+            fit.applied.set(320.);
+            fit.generation.set(2);
+            fit.resizing.set(true);
+            // Pane re-measures back to the current viewport height before the first animated step.
+            fit.measured(gpui::px(now_px), handle, window, cx);
+            assert_eq!(
+                fit.generation.get(),
+                3,
+                "must bump generation to cancel in-flight resize"
+            );
+            assert_eq!(fit.applied.get(), now_px);
+            assert!(fit.settled(), "cancelling resize clears resizing state");
+        });
     }
 }

@@ -42,12 +42,21 @@ fn tile_lead() -> Pixels {
 
 pub struct AppearancePage {
     size: Entity<SliderState>,
+    size_dirty: bool,
     _subscriptions: Vec<Subscription>,
+}
+
+impl Drop for AppearancePage {
+    fn drop(&mut self) {
+        if self.size_dirty {
+            prefs::flush();
+        }
+    }
 }
 
 impl AppearancePage {
     pub fn new(_services: Services, _window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let now = prefs::get().message_size;
+        let now = prefs::message_size();
         let size = cx.new(|_| {
             SliderState::new()
                 .min(f32::from(prefs::MESSAGE_SIZE_MIN))
@@ -55,19 +64,28 @@ impl AppearancePage {
                 .step(1.)
                 .default_value(f32::from(now))
         });
-        let subscriptions = vec![cx.subscribe(&size, |_, _, e: &SliderEvent, cx| {
-            let (SliderEvent::Change(v) | SliderEvent::Release(v)) = e;
+        let subscriptions = vec![cx.subscribe(&size, |this, _, e: &SliderEvent, cx| {
+            let (v, released) = match e {
+                SliderEvent::Change(v) => (v, false),
+                SliderEvent::Release(v) => (v, true),
+            };
             let pt = v.start().round().clamp(
                 f32::from(prefs::MESSAGE_SIZE_MIN),
                 f32::from(prefs::MESSAGE_SIZE_MAX),
             ) as u8;
-            if prefs::get().message_size != pt {
-                prefs::update(|p| p.message_size = pt);
+            if prefs::message_size() != pt {
+                prefs::set_in_memory(|p| p.message_size = pt);
+                this.size_dirty = true;
                 cx.notify();
+            }
+            if released && this.size_dirty {
+                this.size_dirty = false;
+                prefs::flush();
             }
         })];
         Self {
             size,
+            size_dirty: false,
             _subscriptions: subscriptions,
         }
     }
@@ -213,7 +231,7 @@ impl Render for AppearancePage {
                 .into_any_element()
             })
             .collect();
-        let size = prefs::get().message_size;
+        let size = prefs::message_size();
         let mark = |t: (Pixels, Pixels)| {
             div()
                 .flex_none()

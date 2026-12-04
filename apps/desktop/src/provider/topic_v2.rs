@@ -40,9 +40,6 @@ use crate::data::{
 const REVIEW_SCAN: usize = 60;
 /// Topics listed under 被这些话题引用.
 const CITED_LIMIT: usize = 10;
-/// How long the review card of a 话题 is kept before its messages are read again (views
-/// ask for it on every frame).
-const REVIEW_TTL: Duration = Duration::from_secs(2);
 /// How long the list of citing topics is kept before it is read again.
 const CITED_TTL: Duration = Duration::from_secs(30);
 /// Rows of a thumbnail.
@@ -69,8 +66,14 @@ struct Inner {
     fetching: HashSet<(String, u32)>,
     /// File sha256 -> length in ms (`None`: not a media file we can read).
     durations: HashMap<String, Option<u64>>,
-    /// Topic -> its review card and when it was looked for.
-    reviews: HashMap<String, (Instant, Option<ReviewCard>)>,
+    /// Topic -> `(store_revision, review_card)`.
+    reviews: HashMap<String, (u64, Option<ReviewCard>)>,
+    /// Topic -> `(store_revision, pr_link)`.
+    pr_links: HashMap<String, (u64, Option<proto::PrLink>)>,
+    /// Message id -> `(store_revision, proof)`.
+    proofs: HashMap<String, (u64, Vec<crate::data::v2::Proof>)>,
+    /// Topic -> `(store_revision, artifacts)`.
+    topic_artifacts: HashMap<String, (u64, std::sync::Arc<[crate::data::ArtifactSummary]>)>,
     /// Artifact -> citing topics and when they were read.
     cited: HashMap<String, (Instant, Vec<(String, String)>)>,
     /// PR diff file sha256 -> what was read from it (`Loading` while it downloads).
@@ -96,6 +99,15 @@ impl Inner {
         }
         if self.reviews.len() >= MAX_ENTRIES {
             self.reviews.clear();
+        }
+        if self.pr_links.len() >= MAX_ENTRIES {
+            self.pr_links.clear();
+        }
+        if self.proofs.len() >= MAX_ENTRIES {
+            self.proofs.clear();
+        }
+        if self.topic_artifacts.len() >= MAX_ENTRIES {
+            self.topic_artifacts.clear();
         }
         if self.diffs.len() >= MAX_ENTRIES {
             self.diffs.clear();
@@ -552,14 +564,100 @@ impl CoreProvider {
 
     pub(super) fn pr_link(&self, topic_id: &str) -> Option<proto::PrLink> {
         let a = self.account()?;
-        a.client
-            .topic_links(&self.resolve_topic(topic_id))
+        let real = self.resolve_topic(topic_id);
+        let rev = a.client.store().revision();
+        let generation = a.generation;
+        if let Some((r, link)) = lock(&self.shared.topic_v2.inner)
+            .for_generation(generation)
+            .pr_links
+            .get(&real)
+            && *r == rev
+        {
+            return link.clone();
+        }
+        let link = a
+            .client
+            .topic_links(&real)
             .unwrap_or_default()
             .into_iter()
             .find_map(|l| match l {
                 TopicLink::Pr(p) => Some(p),
                 TopicLink::Unknown => None,
-            })
+            });
+        lock(&self.shared.topic_v2.inner)
+            .for_generation(generation)
+            .pr_links
+            .insert(real, (rev, link.clone()));
+        link
+    }
+
+    pub(super) fn cached_message_proof(
+        &self,
+        generation: u64,
+        rev: u64,
+        message_id: &str,
+    ) -> Option<Vec<crate::data::v2::Proof>> {
+        lock(&self.shared.topic_v2.inner)
+            .for_generation(generation)
+            .proofs
+            .get(message_id)
+            .filter(|(r, _)| *r == rev)
+            .map(|(_, p)| p.clone())
+    }
+
+    pub(super) fn remember_message_proof(
+        &self,
+        generation: u64,
+        rev: u64,
+        message_id: &str,
+        proof: Vec<crate::data::v2::Proof>,
+    ) {
+        lock(&self.shared.topic_v2.inner)
+            .for_generation(generation)
+            .proofs
+            .insert(message_id.to_string(), (rev, proof));
+    }
+
+    pub(super) fn cached_topic_artifacts(
+        &self,
+        generation: u64,
+        rev: u64,
+        real_topic_id: &str,
+        topic_id: &str,
+    ) -> Option<Vec<crate::data::ArtifactSummary>> {
+        let list = lock(&self.shared.topic_v2.inner)
+            .for_generation(generation)
+            .topic_artifacts
+            .get(real_topic_id)
+            .filter(|(r, _)| *r == rev)
+            .map(|(_, v)| v.clone())?;
+        let mut out = list.to_vec();
+        if real_topic_id != topic_id {
+            for item in &mut out {
+                item.topic_id = topic_id.to_string();
+            }
+        }
+        Some(out)
+    }
+
+    pub(super) fn remember_topic_artifacts(
+        &self,
+        generation: u64,
+        rev: u64,
+        real_topic_id: &str,
+        list: &[crate::data::ArtifactSummary],
+    ) {
+        let mut canonical = list.to_vec();
+        for item in &mut canonical {
+            item.topic_id = real_topic_id.to_string();
+        }
+        lock(&self.shared.topic_v2.inner)
+            .for_generation(generation)
+            .topic_artifacts
+            .insert(
+                real_topic_id.to_string(),
+                (rev, std::sync::Arc::from(canonical)),
+            );
     }
 
     pub(super) fn topic_changes_inner(
@@ -638,13 +736,15 @@ impl CoreProvider {
     /// The newest card in a 话题 that asks for a review of its PR: a v2 ask about a PR (with
     /// a diff or a PR ref), else a v1 approval card while the 话题 waits on a review.
     fn review_card(&self, group_id: &str, topic_id: &str) -> Option<ReviewCard> {
+        let a = self.account()?;
+        let rev = a.client.store().revision();
         let real = self.resolve_topic(topic_id);
-        let generation = self.topic_v2_generation();
-        if let Some((at, card)) = lock(&self.shared.topic_v2.inner)
+        let generation = a.generation;
+        if let Some((r, card)) = lock(&self.shared.topic_v2.inner)
             .for_generation(generation)
             .reviews
             .get(&real)
-            && at.elapsed() < REVIEW_TTL
+            && *r == rev
         {
             return card.clone();
         }
@@ -652,7 +752,7 @@ impl CoreProvider {
         lock(&self.shared.topic_v2.inner)
             .for_generation(generation)
             .reviews
-            .insert(real, (Instant::now(), card.clone()));
+            .insert(real, (rev, card.clone()));
         card
     }
 
@@ -841,7 +941,7 @@ impl CoreProvider {
         let Some(a) = self.account() else {
             return Vec::new();
         };
-        let generation = self.topic_v2_generation();
+        let generation = a.generation;
         if let Some((at, list)) = lock(&self.shared.topic_v2.inner)
             .for_generation(generation)
             .cited
@@ -927,7 +1027,7 @@ impl CoreProvider {
         fetch: bool,
     ) -> Option<ArtifactPreview> {
         let a = self.account()?;
-        let generation = self.topic_v2_generation();
+        let generation = a.generation;
         let key = (artifact_id.to_string(), version);
         if let Some(p) = lock(&self.shared.topic_v2.inner)
             .for_generation(generation)
@@ -966,7 +1066,7 @@ impl CoreProvider {
 
     fn fetch_version(&self, artifact_id: &str, version: u32) {
         let Some(a) = self.account() else { return };
-        let generation = self.topic_v2_generation();
+        let generation = a.generation;
         if !lock(&self.shared.topic_v2.inner)
             .for_generation(generation)
             .fetching
@@ -1045,6 +1145,28 @@ impl CoreProvider {
             .insert(file.sha256.clone(), length);
         length
     }
+}
+
+/// The files of a PR diff file (`PrDiff` JSON, docs/protocol.md "Topic links"); `None` when it
+/// does not parse or breaks the protocol's limits.
+pub fn pr_files_of(bytes: &[u8]) -> Option<PrFiles> {
+    let d: proto::PrDiff = serde_json::from_slice(bytes).ok()?;
+    d.validate().ok()?;
+    Some(PrFiles {
+        truncated: d.truncated == Some(true),
+        files: d
+            .files
+            .into_iter()
+            .map(|f| ChangedFile {
+                path: f.path,
+                previous_path: f.previous_path,
+                status: f.status,
+                additions: f.additions,
+                deletions: f.deletions,
+                patch: f.patch,
+            })
+            .collect(),
+    })
 }
 
 #[cfg(test)]
@@ -1266,26 +1388,4 @@ mod tests {
         assert_eq!(media_length(&p), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
-
-/// The files of a PR diff file (`PrDiff` JSON, docs/protocol.md "Topic links"); `None` when it
-/// does not parse or breaks the protocol's limits.
-pub fn pr_files_of(bytes: &[u8]) -> Option<PrFiles> {
-    let d: proto::PrDiff = serde_json::from_slice(bytes).ok()?;
-    d.validate().ok()?;
-    Some(PrFiles {
-        truncated: d.truncated == Some(true),
-        files: d
-            .files
-            .into_iter()
-            .map(|f| ChangedFile {
-                path: f.path,
-                previous_path: f.previous_path,
-                status: f.status,
-                additions: f.additions,
-                deletions: f.deletions,
-                patch: f.patch,
-            })
-            .collect(),
-    })
 }

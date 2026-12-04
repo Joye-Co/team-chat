@@ -93,6 +93,8 @@ pub struct AccountPage {
     /// My member row, read when the session or the members change rather
     /// than on every frame (`session()` reads the store).
     me: Option<Member>,
+    team_role: Option<super::TeamRole>,
+    solo: bool,
     name: Entity<InputState>,
     role: Entity<InputState>,
     /// The values the fields were last filled from, to keep edits on refresh.
@@ -180,6 +182,8 @@ impl AccountPage {
                 |this, _, changes: &Changes, window, cx| {
                     if changes.any(|c| matches!(c, Change::Members | Change::Session)) {
                         this.me = read_me(&this.services);
+                        this.team_role = super::my_role(&this.services);
+                        this.solo = super::solo(&this.services);
                         this.fill_from_me(window, cx);
                         cx.notify();
                     }
@@ -213,6 +217,8 @@ impl AccountPage {
         ];
         let mut this = Self {
             me: read_me(&services),
+            team_role: super::my_role(&services),
+            solo: super::solo(&services),
             services,
             name,
             role,
@@ -1393,9 +1399,7 @@ impl AccountPage {
             .filter(|r| !r.is_empty())
             .unwrap_or_else(|| s::NO_ROLE.to_string());
         // My 身份 after the 岗位; one person alone has none to show (design-roles 3.10).
-        let level = super::my_role(&self.services)
-            .filter(|_| !super::solo(&self.services))
-            .map(super::role_text);
+        let level = self.team_role.filter(|_| !self.solo).map(super::role_text);
         let page = cx.entity();
         div()
             .w_full()

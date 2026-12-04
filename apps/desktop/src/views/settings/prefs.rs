@@ -75,10 +75,7 @@ pub fn saving() -> bool {
 }
 
 fn read_file() -> LocalPrefs {
-    std::fs::read(crate::views::columns::layout_file())
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| v.get("settings").cloned())
+    crate::views::shell::layout::get("settings")
         .and_then(|v| serde_json::from_value::<LocalPrefs>(v).ok())
         .map(|mut p| {
             p.message_size = p.message_size.clamp(MESSAGE_SIZE_MIN, MESSAGE_SIZE_MAX);
@@ -93,12 +90,52 @@ pub fn get() -> LocalPrefs {
     cache.get_or_insert_with(read_file).clone()
 }
 
-/// Changes the settings and saves them (unless a self-test runs).
+/// Snapshot of action names that have custom shortcuts (one lock per render frame).
+pub fn custom_shortcut_actions() -> std::collections::BTreeSet<String> {
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache
+        .get_or_insert_with(read_file)
+        .shortcuts
+        .keys()
+        .cloned()
+        .collect()
+}
+
+/// Fast read of `message_size` without cloning `shortcuts` or `last_pane`.
+pub fn message_size() -> u8 {
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.get_or_insert_with(read_file).message_size
+}
+
+/// Updates the in-memory settings cache without serializing to `layout.json` yet
+/// (for high-frequency slider drags; pair with [`flush`]).
+pub fn set_in_memory(f: impl FnOnce(&mut LocalPrefs)) {
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let prefs = cache.get_or_insert_with(read_file);
+    f(prefs);
+}
+
+/// Persists the current in-memory settings cache to `layout.json` (unless a self-test runs).
+pub fn flush() {
+    if !SAVING.load(Ordering::SeqCst) {
+        return;
+    }
+    let next = get();
+    if let Ok(value) = serde_json::to_value(&next) {
+        crate::views::shell::layout::merge(&[("settings", value)]);
+    }
+}
+
+/// Changes the settings and saves them (unless a self-test runs or nothing changed).
 pub fn update(f: impl FnOnce(&mut LocalPrefs)) {
     let next = {
         let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         let prefs = cache.get_or_insert_with(read_file);
+        let before = prefs.clone();
         f(prefs);
+        if *prefs == before {
+            return;
+        }
         prefs.clone()
     };
     if SAVING.load(Ordering::SeqCst)
