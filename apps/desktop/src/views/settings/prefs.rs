@@ -63,10 +63,13 @@ impl Default for LocalPrefs {
 static CACHE: Mutex<Option<LocalPrefs>> = Mutex::new(None);
 static SAVING: AtomicBool = AtomicBool::new(true);
 
-/// Self-tests and screenshot scenes: use the defaults and never write.
+/// Self-tests and screenshot scenes: use the defaults and never write. Only the first call
+/// resets to the defaults: tests run in parallel, and a later call must not wipe what another
+/// test just changed.
 pub fn stop_saving() {
-    SAVING.store(false, Ordering::SeqCst);
-    *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(LocalPrefs::default());
+    if SAVING.swap(false, Ordering::SeqCst) {
+        *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(LocalPrefs::default());
+    }
 }
 
 /// False in self-tests and screenshot scenes.
