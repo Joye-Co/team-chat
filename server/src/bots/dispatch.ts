@@ -1,6 +1,6 @@
 // Pure rules of the bots feature: machine choice, health gating, approval answers, prompt and
 // progress text. No I/O here, so the rules are easy to test.
-import type { BotRunner, CliInfo, Health, Machine, MachineInfo } from "@chat/protocol";
+import type { BotRunner, CliInfo, Health, Machine, MachineInfo, VmSize } from "@chat/protocol";
 import type { GithubState } from "../monitor/alerts";
 import { REFS_RULE } from "./refs";
 
@@ -340,6 +340,8 @@ export interface MachineView {
    * (`loadMachineViews`): any state when it runs tasks in VMs, else only `signed_in`.
    */
   github?: GithubState;
+  /** design-personal-ai: the VM size an admin set for this machine's runs. */
+  vm?: VmSize;
   /** Optional owner note about the machine. */
   note?: string;
   /** Host capabilities reported by the daemon (`hello.machine.capabilities`). */
@@ -404,6 +406,8 @@ export interface DispatchCtx {
   fromMachine?: string | null;
   /** Who last changed the AI member's runner (`bot_runners.updated_by`). */
   updatedBy?: string | null;
+  /** design-personal-ai: the AI member's own person; it runs only on his computers, for anyone. */
+  botOwnerId?: string | null;
 }
 
 /**
@@ -420,6 +424,8 @@ export function mayTake(m: Pick<MachineView, "id" | "labels" | "ownerId" | "pers
     : runner.machineId
       ? m.id === runner.machineId
       : labelsMatch(runner.labels, m.labels);
+  // design-personal-ai: someone's own AI member works only on his computers, and there for anyone.
+  if (ctx?.botOwnerId) return placed && m.ownerId === ctx.botOwnerId;
   if (!m.ownerId || !ctx) return placed;
   if (ctx.requestedFor === m.ownerId) return placed || m.personalBots?.has(ctx.botId) === true || ctx.fromMachine === m.id;
   const hookPinned = runner.machineIds?.length ? runner.machineIds.includes(m.id) : runner.machineId === m.id;
@@ -640,6 +646,7 @@ export function toMachine(m: MachineView, createdBy: string, createdAt: number, 
   if (m.health) out.health = m.health;
   if (m.clis) out.clis = m.clis;
   if (m.github) out.github = m.github;
+  if (m.vm) out.vm = m.vm;
   if (m.note) out.note = m.note;
   const caps = m.capabilities ?? m.info?.capabilities;
   if (caps && caps.length > 0) out.capabilities = caps;
