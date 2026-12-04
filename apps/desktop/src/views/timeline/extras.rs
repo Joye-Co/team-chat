@@ -28,20 +28,27 @@ use crate::{
 pub struct ExtrasContext<'a> {
     pub provider: &'a Arc<dyn ChatProvider>,
     pub members: &'a [Member],
+    pub members_by_id: Option<&'a std::collections::HashMap<crate::data::MemberId, Member>>,
+    pub mention_targets: Option<&'a [crate::markdown::MentionTarget]>,
     /// The messages in the timeline window, oldest first (to find a quoted
     /// message without asking the provider).
     pub window_messages: &'a [Message],
     /// My member id.
     pub me: Option<&'a str>,
+    /// Pre-fetched block references of the message being rendered, if already read.
+    pub block_refs: Option<&'a [chat_core::proto::BlockRef]>,
 }
 
 impl ExtrasContext<'_> {
     pub fn member(&self, id: &str) -> Option<&Member> {
+        if let Some(by_id) = self.members_by_id {
+            return by_id.get(id);
+        }
         self.members.iter().find(|m| m.id == id)
     }
 
     pub fn message(&self, id: &str) -> Option<&Message> {
-        self.window_messages.iter().find(|m| m.id == id)
+        self.window_messages.iter().rfind(|m| m.id == id)
     }
 }
 

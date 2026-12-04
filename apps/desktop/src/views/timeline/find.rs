@@ -443,8 +443,11 @@ impl TimelineView {
         let ctx = extras::ExtrasContext {
             provider: &self.services.provider,
             members: &self.members,
+            members_by_id: Some(&self.members_by_id),
+            mention_targets: Some(&self.mention_targets),
             window_messages: &self.messages,
             me: self.me.as_deref(),
+            block_refs: None,
         };
         let mut out = Vec::new();
         for (row, message) in self.messages.iter().enumerate() {

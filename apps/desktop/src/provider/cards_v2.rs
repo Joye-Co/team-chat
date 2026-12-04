@@ -36,6 +36,7 @@ pub struct CardV2Cache {
 #[derive(Default)]
 struct Inner {
     cards: HashMap<String, Option<CardV2Message>>,
+    forgotten_rev: HashMap<String, u64>,
     answers: HashMap<String, Arc<Vec<CardV2Answer>>>,
     mine: HashMap<String, Mine>,
     /// Messages whose queued answer was looked up in the outbox (after a restart `mine` is
@@ -182,9 +183,19 @@ impl CardV2Cache {
     }
 
     /// Messages of a topic changed (a card edit among them): read its cards
-    /// again.
-    pub fn forget_topic(&self, topic_id: &str) {
-        self.lock()
+    /// again once per `store_rev` (skipping in-memory `message.delta` ticks).
+    pub fn forget_topic(&self, topic_id: &str, store_rev: Option<u64>) {
+        let mut inner = self.lock();
+        if let Some(rev) = store_rev {
+            if inner.forgotten_rev.get(topic_id) == Some(&rev) {
+                return;
+            }
+            bound(&mut inner.forgotten_rev);
+            inner.forgotten_rev.insert(topic_id.to_string(), rev);
+        } else {
+            inner.forgotten_rev.remove(topic_id);
+        }
+        inner
             .cards
             .retain(|_, c| c.as_ref().is_none_or(|c| c.topic_id != topic_id));
     }

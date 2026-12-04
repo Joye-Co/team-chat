@@ -41,7 +41,7 @@ use crate::{
         },
         sf_symbols::Sf,
     },
-    views::shell::{PaneView, clock, panes::watch},
+    views::shell::{PaneView, clock},
 };
 
 /// The number column of a point in an answer (`1.`).
@@ -62,23 +62,59 @@ const STARTERS: [&str; 3] = [
     c::SIDE_CHAT_ASK_NEXT,
 ];
 
+type ReadUptoKey = (u64, String, String, Option<Millis>);
+
 pub struct SideChat {
     services: Services,
     input: Entity<TextareaState>,
     scroll: ScrollHandle,
     /// (member, message count) last shown, to keep the newest answer in view.
     shown: Option<(MemberId, usize)>,
+    members_gen: u64,
+    messages_gen: u64,
+    askable_cache: Option<(u64, std::sync::Arc<[Member]>)>,
+    read_upto_cache: Option<(ReadUptoKey, Option<Millis>)>,
+    last_placeholder: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl SideChat {
     pub fn new(services: Services, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        use crate::data::Change;
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 8)
                 .submit_on_enter(true)
         });
-        let mut subs = watch(&services, cx);
+        let mut subs = vec![
+            cx.subscribe(
+                &services.hub,
+                |this: &mut Self, _, changes: &crate::app::Changes, cx| {
+                    if changes.any(|c| {
+                        matches!(c, Change::Members | Change::Session | Change::Connection)
+                    }) {
+                        this.members_gen = this.members_gen.wrapping_add(1);
+                    }
+                    if changes.any(|c| {
+                        matches!(
+                            c,
+                            Change::Messages { .. } | Change::Topics { .. } | Change::Connection
+                        )
+                    }) {
+                        this.messages_gen = this.messages_gen.wrapping_add(1);
+                    }
+                    if changes.any(|c| {
+                        !matches!(
+                            c,
+                            Change::Typing { .. } | Change::Draft { .. } | Change::RunLog { .. }
+                        )
+                    }) {
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.observe(&services.nav, |_, _, cx| cx.notify()),
+        ];
         // --- inc-refs: chips of this composer, and which composer had focus last.
         let refs_hub = crate::views::refs::hub(cx);
         subs.push(cx.subscribe(
@@ -110,6 +146,11 @@ impl SideChat {
             input,
             scroll: ScrollHandle::new(),
             shown: None,
+            members_gen: 1,
+            messages_gen: 1,
+            askable_cache: None,
+            read_upto_cache: None,
+            last_placeholder: None,
             _subscriptions: subs,
         }
     }
@@ -160,7 +201,12 @@ impl SideChat {
     }
 
     /// Bots I can ask, Jojo first.
-    fn askable(&self) -> Vec<Member> {
+    fn askable(&mut self) -> std::sync::Arc<[Member]> {
+        if let Some((stamp, bots)) = &self.askable_cache
+            && *stamp == self.members_gen
+        {
+            return bots.clone();
+        }
         let mut bots: Vec<Member> = self
             .services
             .provider
@@ -170,25 +216,29 @@ impl SideChat {
             .collect();
         let default = self.services.provider.side_chat_default_member();
         bots.sort_by_key(|m| (Some(&m.id) != default.as_ref(), m.name.to_lowercase()));
+        let bots: std::sync::Arc<[Member]> = bots.into();
+        self.askable_cache = Some((self.members_gen, bots.clone()));
         bots
     }
 
     /// The newest 话题 message at or before `at` (what the member read).
-    fn read_upto(&self, g: &str, t: &str, at: Option<Millis>) -> Option<Millis> {
-        let window = self.services.provider.messages(g, t, 200);
-        window
-            .messages
-            .iter()
-            .filter(|m| m.created_seq > 0 && at.is_none_or(|at| m.created_at <= at))
-            .map(|m| m.created_at)
-            .max()
+    fn read_upto(&mut self, g: &str, t: &str, at: Option<Millis>) -> Option<Millis> {
+        let key = (self.messages_gen, g.to_string(), t.to_string(), at);
+        if let Some((cached_key, val)) = &self.read_upto_cache
+            && *cached_key == key
+        {
+            return *val;
+        }
+        let val = self.services.provider.latest_message_at_or_before(g, t, at);
+        self.read_upto_cache = Some((key, val));
+        val
     }
 
     /// The h52 header (§2.2, §2.5): `单独问` and the member as an inline
     /// pop-up h28 (max 200, the name truncates, the full name in its tooltip) over the 12
     /// muted `只有你能看到`, and the 32 ghost close at the far right.
     fn header(
-        &self,
+        &mut self,
         member: Option<&Member>,
         description: String,
         window: &mut Window,
@@ -207,7 +257,7 @@ impl SideChat {
             .max_w(SELECT_MAX)
             .named(fill(c::SIDE_CHAT_CHANGE_MEMBER, &[("name", &name)]))
             .dropdown_menu(move |mut menu, _window, _cx| {
-                for m in &bots {
+                for m in bots.iter() {
                     let services = services.clone();
                     let id = m.id.clone();
                     let label = match &m.role {
@@ -623,7 +673,7 @@ impl SideChat {
             .into_any_element()
     }
 
-    fn composer(&self, name: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn composer(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         // A placeholder cannot truncate itself: a long name is cut (the
         // placeholder's own `…` ends it) so the line never clips mid-glyph
         // at the field edge.
@@ -634,9 +684,11 @@ impl SideChat {
             .trim_end()
             .to_string();
         let placeholder = fill(c::SIDE_CHAT_PLACEHOLDER, &[("name", &short)]);
-        self.input.update(cx, |s, cx| {
-            s.set_placeholder(placeholder.clone(), window, cx)
-        });
+        if self.last_placeholder.as_deref() != Some(placeholder.as_str()) {
+            self.last_placeholder = Some(placeholder.clone());
+            self.input
+                .update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
+        }
         // --- inc-refs: the chips of this aside's composer.
         let key = self.target(cx);
         let side_refs: Vec<crate::data::DraftRef> = key

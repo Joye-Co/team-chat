@@ -109,9 +109,9 @@ pub fn may_emit(ctx: &Ctx, b: &CardV2Block) -> bool {
         Some(EmitBy::Keyword(EmitByKeyword::Owners)) => {
             member.is_some_and(|m| m.level == MemberLevel::Owner)
         }
-        Some(EmitBy::Keyword(EmitByKeyword::Requester)) => provider
-            .topic(&ctx.msg.group_id, &ctx.msg.topic_id)
-            .is_some_and(|t| t.created_by == me),
+        Some(EmitBy::Keyword(EmitByKeyword::Requester)) => {
+            ctx.topic.as_ref().is_some_and(|t| t.created_by == me)
+        }
         Some(EmitBy::Keyword(EmitByKeyword::Ask)) => ctx.live(),
         Some(EmitBy::Keyword(EmitByKeyword::Unknown)) => false,
         None if on_surface && ctx.card.ask.is_some() => ctx.live(),

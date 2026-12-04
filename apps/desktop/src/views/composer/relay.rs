@@ -114,6 +114,24 @@ pub fn relay_line(
 }
 
 impl super::ComposerView {
+    pub(super) fn cached_relay_line(&mut self) -> Option<RelayLine> {
+        let rk = (
+            self.editing.is_some(),
+            self.key.clone(),
+            self.last_text.clone(),
+            self.picked.clone(),
+            self.hub_gen,
+        );
+        if let Some((k, cached)) = &self.relay_cache
+            && *k == rk
+        {
+            return cached.clone();
+        }
+        let computed = self.relay_line_now();
+        self.relay_cache = Some((rk, computed.clone()));
+        computed
+    }
+
     /// The 按顺序做 line above the field now: why the server refused my last order here,
     /// else what the draft's order will do (or a hint), none while editing.
     pub(super) fn relay_line_now(&self) -> Option<RelayLine> {
@@ -133,7 +151,9 @@ impl super::ComposerView {
         {
             return Some(RelayLine { text, error: true });
         }
-        if self.last_text.trim().is_empty() {
+        if self.last_text.trim().is_empty()
+            || (self.picked.is_empty() && !self.last_text.contains('@'))
+        {
             return None;
         }
         let in_chat = topic.is_some_and(crate::data::is_main_topic);

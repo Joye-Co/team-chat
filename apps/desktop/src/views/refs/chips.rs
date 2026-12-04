@@ -423,18 +423,30 @@ impl MessageExtra for RefsExtra {
         _window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
-        let refs = ctx.provider.message_block_refs(message);
+        let owned;
+        let refs: &[BlockRef] = match ctx.block_refs {
+            Some(r) => r,
+            None => {
+                owned = ctx.provider.message_block_refs(message);
+                &owned
+            }
+        };
         if refs.is_empty() {
             return None;
         }
-        Some(sent_refs(message, &refs, cx))
+        Some(sent_refs(message, refs, cx))
     }
 }
 
 /// The body a row shows: without the exact prefix of its references.
 pub fn shown_body<'a>(message: &'a Message, provider: &Arc<dyn ChatProvider>) -> &'a str {
     let refs = provider.message_block_refs(message);
-    super::strip_prefix(&message.body, &refs).unwrap_or(&message.body)
+    shown_body_with_refs(&message.body, &refs)
+}
+
+/// [`shown_body`] when the caller already fetched `refs`.
+pub fn shown_body_with_refs<'a>(body: &'a str, refs: &[BlockRef]) -> &'a str {
+    super::strip_prefix(body, refs).unwrap_or(body)
 }
 
 /// Chips shown before the rest folds into "+N": with chips at most 320 wide, 3 chips and

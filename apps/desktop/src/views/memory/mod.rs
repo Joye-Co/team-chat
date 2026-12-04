@@ -80,8 +80,13 @@ pub struct MemoryBoard {
     /// to the members or the session: a frame reads no store.
     me: std::cell::RefCell<Option<Option<crate::data::Member>>>,
     names: std::cell::RefCell<std::collections::HashMap<String, Option<String>>>,
+    /// Cached formatted `(updated_at, meta_line)` per memory id for the current minute bucket
+    /// so scroll frames do not call `chrono::Local` or re-format strings per row.
+    meta_cache: std::cell::RefCell<MetaCache>,
     _subscriptions: Vec<Subscription>,
 }
+
+type MetaCache = (i64, std::collections::HashMap<String, (i64, String)>);
 
 impl MemoryBoard {
     pub fn new(
@@ -99,6 +104,7 @@ impl MemoryBoard {
                 if changes.any(|c| matches!(c, Change::Members | Change::Session)) {
                     this.me.replace(None);
                     this.names.borrow_mut().clear();
+                    this.meta_cache.borrow_mut().1.clear();
                     let rescoped = this.rescope();
                     let folded = this.single_user();
                     if rescoped || folded != this.folded {
@@ -126,6 +132,7 @@ impl MemoryBoard {
             signed_out: false,
             me: Default::default(),
             names: Default::default(),
+            meta_cache: Default::default(),
             _subscriptions: subscriptions,
         };
         this.rescope();
@@ -584,23 +591,41 @@ impl MemoryBoard {
         &self,
         m: &Memory,
         writer: bool,
+        now: crate::data::Millis,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let k = native_colors(cx);
         let retired = m.status == MemoryStatus::Retired;
-        let now = self.services.provider.clock_now();
-        let name = |id: &str| self.name_of(id);
-        let meta = fill(
-            c::META,
-            &[
-                ("source", &model::source_text(m, &name)),
-                (
-                    "time",
-                    &crate::views::group_page::kit::day_and_time(now, m.updated_at, false),
-                ),
-            ],
-        );
+        let minute_bucket = now / 60_000;
+        let cached_meta = {
+            let mut mc = self.meta_cache.borrow_mut();
+            if mc.0 != minute_bucket || mc.1.len() > 2048 {
+                mc.0 = minute_bucket;
+                mc.1.clear();
+            }
+            mc.1.get(&m.id)
+                .filter(|(at, _)| *at == m.updated_at)
+                .map(|(_, s)| s.clone())
+        };
+        let meta = cached_meta.unwrap_or_else(|| {
+            let name = |id: &str| self.name_of(id);
+            let formatted = fill(
+                c::META,
+                &[
+                    ("source", &model::source_text(m, &name)),
+                    (
+                        "time",
+                        &crate::views::group_page::kit::day_and_time(now, m.updated_at, false),
+                    ),
+                ],
+            );
+            self.meta_cache
+                .borrow_mut()
+                .1
+                .insert(m.id.clone(), (m.updated_at, formatted.clone()));
+            formatted
+        });
         let line = |key: &str, text: String| {
             TruncText::new(text)
                 .id(self.id(format!("{key}-{}", m.id)))
@@ -749,17 +774,17 @@ impl MemoryBoard {
     /// The kind groups, then 已停用 (folded).
     fn lists_block(
         &self,
-        memories: &[Memory],
+        lists: &model::Lists<'_>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let lists = model::lists_in(self.kind_order(), memories);
+        let now = self.services.provider.clock_now();
         let mut out: Vec<AnyElement> = Vec::new();
         for g in &lists.groups {
             let rows = g
                 .items
                 .iter()
-                .map(|m| self.memory_row(m, self.writes(m), window, cx))
+                .map(|m| self.memory_row(m, self.writes(m), now, window, cx))
                 .collect();
             out.push(
                 div()
@@ -799,7 +824,7 @@ impl MemoryBoard {
                 let rows = lists
                     .retired
                     .iter()
-                    .map(|m| self.memory_row(m, self.writes(m), window, cx))
+                    .map(|m| self.memory_row(m, self.writes(m), now, window, cx))
                     .collect();
                 block = block.child(self.frame(rows, cx));
             }
@@ -953,13 +978,11 @@ impl MemoryBoard {
             return out;
         }
         out.extend(self.updates_block(&day, writer, cx));
-        if model::lists_in(self.kind_order(), &memories)
-            .groups
-            .is_empty()
-        {
+        let lists = model::lists_in(self.kind_order(), &memories);
+        if lists.groups.is_empty() {
             out.push(self.empty(cx));
         }
-        out.extend(self.lists_block(&memories, window, cx));
+        out.extend(self.lists_block(&lists, window, cx));
         out
     }
 }

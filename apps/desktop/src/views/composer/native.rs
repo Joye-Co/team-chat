@@ -342,7 +342,7 @@ impl ComposerView {
             );
         }
         // Usable: 按顺序做 (design-relay §3.6), a hint muted, a refusal in red.
-        if let Some(line) = self.relay_line_now() {
+        if let Some(line) = self.cached_relay_line() {
             above.push(
                 div()
                     .id("composer-relay-line")

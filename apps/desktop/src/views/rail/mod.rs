@@ -159,9 +159,26 @@ impl RailView {
         let search =
             cx.new(|cx| InputState::new(window, cx).placeholder(common::SEARCH_PLACEHOLDER));
         let subscriptions = vec![
-            cx.subscribe(&services.hub, |this, _, _: &Changes, cx| {
+            cx.subscribe(&services.hub, |this, _, changes: &Changes, cx| {
+                if !changes.any(|c| {
+                    !matches!(
+                        c,
+                        crate::data::Change::Typing { .. }
+                            | crate::data::Change::RunLog { .. }
+                            | crate::data::Change::Draft { .. }
+                    )
+                }) {
+                    return;
+                }
                 this.cache = None;
-                this.session = None;
+                if changes.any(|c| {
+                    matches!(
+                        c,
+                        crate::data::Change::Session | crate::data::Change::Members
+                    )
+                }) {
+                    this.session = None;
+                }
                 cx.notify();
             }),
             cx.observe(&services.nav, |_, _, cx| cx.notify()),
@@ -520,7 +537,7 @@ impl RailView {
         {
             return None;
         }
-        let (title, detail) = crate::views::connection_banner::banner_lines(state.clone())?;
+        let (title, detail) = crate::views::connection_banner::banner_lines(state)?;
         let retry = crate::ui::native::push_button(
             "rail-reconnect",
             if state == ConnectionState::TokenUnreadable {

@@ -340,6 +340,16 @@ pub(crate) struct Node<'a, 'b> {
     pub narrow: bool,
     /// Container depth of this node (top level is 0).
     pub depth: usize,
+    seq: &'a std::cell::Cell<usize>,
+    fading: bool,
+}
+
+impl Node<'_, '_> {
+    fn next_ix(&self) -> usize {
+        let n = self.seq.get();
+        self.seq.set(n + 1);
+        if self.fading { 1_000_000 + n } else { n }
+    }
 }
 
 /// The body of a 2.1 card: top-level blocks with their spacing, the first
@@ -369,12 +379,15 @@ pub(crate) fn body(ctx: &Ctx, window: &mut Window, cx: &mut App) -> Vec<AnyEleme
         drafts_kept: ui.drafts_kept.clone(),
         fade_timer: None,
     };
+    let seq = std::cell::Cell::new(0usize);
     let node = Node {
         ctx,
         tree: &tree,
         ui: &snapshot,
         narrow,
         depth: 0,
+        seq: &seq,
+        fading: false,
     };
     let order = fold_order(&tree.top);
     let hidden: BTreeSet<usize> = if unfolded || order.len() <= FOLD_AFTER {
@@ -452,10 +465,9 @@ pub(crate) fn body(ctx: &Ctx, window: &mut Window, cx: &mut App) -> Vec<AnyEleme
                 gpui::canvas(
                     move |bounds, window, _| {
                         let w = f32::from(bounds.size.width);
-                        let now_narrow = w < ROW_FOLD;
-                        let first = width.get() == 0.;
+                        let now_narrow = w > 0. && w < ROW_FOLD;
                         width.set(w);
-                        if first || now_narrow != was_narrow {
+                        if w > 0. && now_narrow != was_narrow {
                             window.refresh();
                         }
                     },
@@ -513,11 +525,15 @@ fn schedule_fade_end(ui: &gpui::Entity<CardUi>, rev: u32, cx: &mut App) -> bool 
 /// A block the new rev removed, fading out where it stood (opacity only, no transforms).
 fn removed(node: &Node, b: &CardV2Block, window: &mut Window, cx: &mut App) -> AnyElement {
     let ctx = node.ctx;
+    let fading_node = Node {
+        fading: true,
+        ..*node
+    };
     let inner = match b {
         CardV2Block::Group { .. } | CardV2Block::Stack { .. } | CardV2Block::Row { .. } => {
-            b20::block(ctx, b, 0, window, cx)
+            b20::block(ctx, b, fading_node.next_ix(), window, cx)
         }
-        _ => leaf(node, b, window, cx),
+        _ => leaf(&fading_node, b, window, cx),
     };
     let id = b.id().unwrap_or("");
     crate::ui::motion::once(
@@ -587,8 +603,8 @@ fn leaf(node: &Node, b: &CardV2Block, window: &mut Window, cx: &mut App) -> AnyE
         CardV2Block::Chart { .. } => data::chart(node, b, window, cx),
         CardV2Block::Metric { .. } => data::metric(node, b, window, cx),
         CardV2Block::Input { .. } => leaves::input(node, b, window, cx),
-        CardV2Block::Group { .. } => b20::block(ctx, b, 0, window, cx),
-        _ => b20::block(ctx, b, 0, window, cx),
+        CardV2Block::Group { .. } => b20::block(ctx, b, node.next_ix(), window, cx),
+        _ => b20::block(ctx, b, node.next_ix(), window, cx),
     }
 }
 
@@ -606,6 +622,8 @@ pub(crate) fn deeper<'a, 'b>(node: &Node<'a, 'b>) -> Node<'a, 'b> {
         ui: node.ui,
         narrow: node.narrow,
         depth: node.depth + 1,
+        seq: node.seq,
+        fading: node.fading,
     }
 }
 
@@ -1070,5 +1088,139 @@ mod ui_tests {
                 "the next rev's removal has its own"
             );
         });
+    }
+
+    #[gpui::test]
+    fn multiple_text_blocks_in_card_v21_keep_distinct_markdown_cache_entries(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::collections::HashSet;
+
+        use gpui::{Context, ElementId, Entity, IntoElement as _, ParentElement as _, Render};
+
+        use crate::data::cards_v2::CardV2Message;
+        use crate::views::cards::v2::{
+            CardEnv, CardMode, Ctx,
+            form::{CardForm, Values},
+            state::CardState,
+        };
+
+        cx.update(gpui_component::init);
+        let provider: Arc<dyn crate::data::ChatProvider> = crate::fake::v2::V2Samples::new();
+        let card: Arc<CardV2> = Arc::new(
+            serde_json::from_value(serde_json::json!({
+                "v": 2,
+                "catalog": "tc.card/2.1",
+                "rev": 1,
+                "intent": "info",
+                "title": "多段正文",
+                "fallback": "f",
+                "blocks": [
+                    { "id": "intro", "type": "text", "text": "**第一段** intro" },
+                    { "id": "summary", "type": "text", "text": "**第二段** summary" },
+                    { "id": "", "type": "text", "text": "**第三段** no-id-a" },
+                    { "id": "", "type": "text", "text": "**第四段** no-id-b" }
+                ]
+            }))
+            .expect("valid v2.1 card"),
+        );
+        struct CardHarness {
+            env: CardEnv,
+            card: Arc<CardV2>,
+            form: Entity<CardForm>,
+            ui: Entity<CardUi>,
+        }
+        impl Render for CardHarness {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                cx: &mut Context<Self>,
+            ) -> impl gpui::IntoElement {
+                let msg = CardV2Message {
+                    group_id: "g-dev".into(),
+                    message_id: "m-multi-text".into(),
+                    topic_id: "t-1".into(),
+                    author_id: "m-forge".into(),
+                    created_at: 1,
+                    edited_at: None,
+                    card: self.card.clone(),
+                    card_state: None,
+                    cause: None,
+                };
+                let topic = None;
+                let state = CardState::Info;
+                let ctx = Ctx {
+                    env: &self.env,
+                    msg: &msg,
+                    topic: &topic,
+                    card: &self.card,
+                    answers: &[],
+                    state: &state,
+                    form: &self.form,
+                    values: Values::default(),
+                    me: None,
+                    author: "Forge".into(),
+                    mode: CardMode::Topic,
+                    key: "cv2-full--m-multi-text".into(),
+                    ui: self.ui.clone(),
+                    surface_live: true,
+                };
+                div()
+                    .children(super::body(&ctx, window, cx))
+                    .into_any_element()
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(move |_, cx| CardHarness {
+            env: CardEnv::new(provider),
+            form: cx.new(|_| CardForm::new(&card, None)),
+            ui: cx.new(|_| CardUi::new(None)),
+            card,
+        });
+        cx.run_until_parked();
+
+        let keys_and_sources = [
+            ("cv2-full--m-multi-text-text-id-intro", "**第一段** intro"),
+            (
+                "cv2-full--m-multi-text-text-id-summary",
+                "**第二段** summary",
+            ),
+            ("cv2-full--m-multi-text-text-2", "**第三段** no-id-a"),
+            ("cv2-full--m-multi-text-text-3", "**第四段** no-id-b"),
+        ];
+        let first_ids: Vec<gpui::EntityId> = cx.read(|app| {
+            keys_and_sources
+                .iter()
+                .map(|(k, expected)| {
+                    let eid = ElementId::from(*k);
+                    assert_eq!(
+                        crate::markdown::cached_card_body_source(&eid, app).as_deref(),
+                        Some(*expected),
+                        "block {k} keeps its own Markdown source without collision"
+                    );
+                    crate::markdown::cached_card_body_id(&eid, app)
+                        .expect("block cached on first render")
+                })
+                .collect()
+        });
+        let unique: HashSet<_> = first_ids.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            4,
+            "every text block has a distinct TextViewState"
+        );
+
+        // Re-render and confirm all 4 entities stay stable without overwriting one another.
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        let second_ids: Vec<gpui::EntityId> = cx.read(|app| {
+            keys_and_sources
+                .iter()
+                .map(|(k, _)| {
+                    crate::markdown::cached_card_body_id(&ElementId::from(*k), app).unwrap()
+                })
+                .collect()
+        });
+        assert_eq!(first_ids, second_ids);
     }
 }

@@ -27,7 +27,8 @@ use crate::{
 };
 
 /// What the pinned card shows.
-enum Pinned {
+#[derive(Clone)]
+pub(super) enum Pinned {
     /// Review of the 话题's change: PR number, files, who merges.
     Review {
         number: u32,
@@ -166,6 +167,7 @@ impl TopicPage {
     }
 
     fn approve(&mut self, g: String, t: String, cx: &mut Context<Self>) {
+        self.pinned_cache = None;
         let reply = self.services.provider.approve_changes(&g, &t);
         cx.spawn(async move |_, _| {
             let _ = reply.await;
@@ -175,6 +177,7 @@ impl TopicPage {
     }
 
     fn withdraw(&mut self, g: String, t: String, cx: &mut Context<Self>) {
+        self.pinned_cache = None;
         let reply = self.services.provider.withdraw_changes_approval(&g, &t);
         cx.spawn(async move |_, _| {
             let _ = reply.await;
@@ -214,7 +217,14 @@ impl TopicPage {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let k = native_colors(cx);
-        let state = self.pinned_state(g, t)?;
+        let state = match &self.pinned_cache {
+            Some(((cg, ct), cached)) if cg == g && ct == t => cached.clone(),
+            _ => {
+                let s = self.pinned_state(g, t);
+                self.pinned_cache = Some(((g.to_string(), t.to_string()), s.clone()));
+                s
+            }
+        }?;
         // R2-09, A5: while the ask's card is on screen it is the one surface
         // of its question and actions; the banner shows again once the card
         // scrolls away.

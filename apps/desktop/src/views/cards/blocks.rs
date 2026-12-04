@@ -157,23 +157,30 @@ fn render_plain(
 ) -> AnyElement {
     let key = key.to_string();
     match block {
-        CardBlock::Text { text } => markdown::message_body(
-            ElementId::Name(key.into()),
-            text.clone(),
-            &markdown::mention_targets(ctx.members, ctx.me),
-        )
-        .w_full()
-        .into_any_element(),
+        CardBlock::Text { text } => {
+            let owned;
+            let targets = match ctx.mention_targets {
+                Some(t) => t,
+                None => {
+                    owned = markdown::mention_targets(ctx.members, ctx.me);
+                    &owned
+                }
+            };
+            markdown::message_body_cached(ElementId::Name(key.into()), text.clone(), targets, cx)
+                .w_full()
+                .into_any_element()
+        }
         CardBlock::Fields { fields } => render_fields(fields, cx),
         CardBlock::Table { columns, rows } => render_table(&key, columns, rows, None, _window, cx),
         CardBlock::List { items } => render_list(&key, items, None, _window, cx),
         CardBlock::Progress { label, .. } => {
             render_progress(&key, block.progress().unwrap_or(0.0), label.as_deref(), cx)
         }
-        CardBlock::Code { lang, text } => markdown::message_body(
+        CardBlock::Code { lang, text } => markdown::message_body_cached(
             ElementId::Name(key.into()),
             code_fence(lang.as_deref(), text),
             &[],
+            cx,
         )
         .w_full()
         .into_any_element(),

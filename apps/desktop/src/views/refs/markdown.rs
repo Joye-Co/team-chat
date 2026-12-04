@@ -339,15 +339,22 @@ impl TableRefs {
 pub struct TablePlugin {
     pub body: RefsBody,
     /// The top-level blocks of the rendered source (to find `md:<index>`).
-    pub blocks: Vec<(MdBlock, std::ops::Range<usize>)>,
+    pub blocks: std::sync::Arc<[(MdBlock, std::ops::Range<usize>)]>,
 }
 
 impl TablePlugin {
     pub fn new(body: RefsBody, source: &str) -> Self {
         TablePlugin {
             body,
-            blocks: top_level_blocks(source),
+            blocks: std::sync::Arc::from(top_level_blocks(source)),
         }
+    }
+
+    pub fn with_blocks(
+        body: RefsBody,
+        blocks: std::sync::Arc<[(MdBlock, std::ops::Range<usize>)]>,
+    ) -> Self {
+        TablePlugin { body, blocks }
     }
 }
 

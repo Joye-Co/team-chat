@@ -49,8 +49,9 @@ pub struct MemberAvatar {
     /// The row is selected: a bot tile gets a 1 pt `tile-ring`.
     selected: bool,
     dimmed: bool,
-    /// The member, when it has a character (drawn with its live status).
-    character: Option<(characters::CharacterId, Member)>,
+    member_online: bool,
+    /// The member's character, when this build has art for it (drawn with its live status).
+    character: Option<characters::CharacterId>,
     /// A fixed status instead of the live one (previews, the self-test).
     status_override: Option<CharacterStatus>,
     /// v3 status dot on the avatar: blue while the member works, amber
@@ -81,12 +82,9 @@ impl MemberAvatar {
             surface: None,
             selected: false,
             dimmed: member.is_some_and(|m| m.deactivated),
+            member_online: member.is_some_and(|m| m.online),
             // Only a character this build has art for; else the initial.
-            character: member.and_then(|m| {
-                m.character
-                    .filter(|&c| characters::has_art(c))
-                    .map(|c| (c, m.clone()))
-            }),
+            character: member.and_then(|m| m.character.filter(|&c| characters::has_art(c))),
             status_override: None,
             ring: None,
         }
@@ -191,9 +189,11 @@ impl RenderOnce for MemberAvatar {
 
         // Bots: a tinted tile with the fitted character.
         if self.bot || self.character.is_some() {
-            let look: characters::Look = match (&self.character, self.status_override) {
+            let look: characters::Look = match (self.character, self.status_override) {
                 (_, Some(s)) => s.into(),
-                (Some((_, member)), None) => StatusBoard::look(cx, member),
+                (Some(_), None) => {
+                    StatusBoard::look_by_id(cx, &self.id, self.member_online, self.dimmed)
+                }
                 (None, None) => CharacterStatus::Idle.into(),
             };
             // v3: the named member tint (`--c-<name>`), by name when it is
@@ -201,19 +201,18 @@ impl RenderOnce for MemberAvatar {
             let named = theme::MEMBER_TINTS
                 .iter()
                 .any(|n| n.eq_ignore_ascii_case(self.name.trim()));
-            let key = if named {
-                self.name.clone()
+            let key: &str = if named {
+                &self.name
+            } else if let Some(c) = &self.character {
+                c.as_str()
             } else {
-                self.character
-                    .as_ref()
-                    .map(|(c, _)| c.as_str().to_string())
-                    .unwrap_or_else(|| self.id.clone())
+                &self.id
             };
             // §1.8, T1-09: an agent with no character art falls back to its
             // initial on the muted fill with a 1 px border, like a person,
             // in the agent squircle. No colored status pip or ring: the
             // row's StatusBadge carries the state (§2.12).
-            let Some((c, _)) = &self.character else {
+            let Some(c) = &self.character else {
                 let font = initial_size(size);
                 return div()
                     .relative()
@@ -251,7 +250,7 @@ impl RenderOnce for MemberAvatar {
                     div()
                         .size(size)
                         .rounded(theme::radius::bot(size))
-                        .bg(k.bot_tint(&key))
+                        .bg(k.bot_tint(key))
                         .shadow(k.tile_edge())
                         .when(self.selected, |el| el.border_1().border_color(k.tile_ring))
                         .overflow_hidden()

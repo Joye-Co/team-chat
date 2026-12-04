@@ -43,6 +43,10 @@ pub struct CardCache {
 struct Inner {
     /// Message id -> its card (`None`: not a card message).
     cards: HashMap<String, Option<Arc<Card>>>,
+    /// Message id -> topic id, so edits in a topic invalidate cached v1 cards.
+    topics: HashMap<String, String>,
+    /// Topic id -> last store revision already invalidated via `forget_topic`.
+    forgotten_rev: HashMap<String, u64>,
     /// Message id -> action id -> label, from every card version seen.
     labels: HashMap<String, HashMap<String, String>>,
     presses: HashMap<String, Arc<Vec<CardPress>>>,
@@ -121,7 +125,35 @@ impl CardCache {
     pub fn remember(&self, messages: &[proto::Message]) {
         let mut inner = self.lock();
         for m in messages.iter().filter(|m| !m.id.is_empty()) {
+            bound(&mut inner.topics);
+            inner.topics.insert(m.id.clone(), m.topic_id.clone());
             inner.put_card(&m.id, card_of(m));
+        }
+    }
+
+    /// Messages of a topic changed in the store: drop cached v1 cards of `topic_id`
+    /// once per `store_rev` (skipping in-memory `message.delta` ticks).
+    pub fn forget_topic(&self, topic_id: &str, store_rev: Option<u64>) {
+        let mut inner = self.lock();
+        if let Some(rev) = store_rev {
+            if inner.forgotten_rev.get(topic_id) == Some(&rev) {
+                return;
+            }
+            bound(&mut inner.forgotten_rev);
+            inner.forgotten_rev.insert(topic_id.to_string(), rev);
+        } else {
+            inner.forgotten_rev.remove(topic_id);
+        }
+        let mut drop_ids = Vec::new();
+        inner.topics.retain(|mid, tid| {
+            let keep = tid != topic_id;
+            if !keep {
+                drop_ids.push(mid.clone());
+            }
+            keep
+        });
+        for mid in drop_ids {
+            inner.cards.remove(&mid);
         }
     }
 
@@ -130,8 +162,14 @@ impl CardCache {
             return card.clone();
         }
         let message = client.store().message(message_id).ok().flatten();
-        self.lock()
-            .put_card(message_id, message.as_ref().and_then(card_of))
+        let mut inner = self.lock();
+        if let Some(m) = &message {
+            bound(&mut inner.topics);
+            inner
+                .topics
+                .insert(message_id.to_string(), m.topic_id.clone());
+        }
+        inner.put_card(message_id, message.as_ref().and_then(card_of))
     }
 
     pub fn presses(&self, client: &Client, message_id: &str) -> Vec<CardPress> {

@@ -161,8 +161,15 @@ pub struct ComposerView {
     /// The member at work in the open 话题 (v2): the field says 插一句…
     /// and that the member reads it before its next step.
     working: Option<String>,
+    /// Bumped on every hub notification so `working` and `relay_line` only
+    /// query the provider when inputs or data actually change.
+    hub_gen: u64,
+    working_key: Option<(bool, bool, Option<DraftKey>, u64)>,
+    relay_cache: Option<(RelayCacheKey, Option<relay::RelayLine>)>,
     _subscriptions: Vec<Subscription>,
 }
+
+type RelayCacheKey = (bool, Option<DraftKey>, String, Vec<MemberId>, u64);
 
 impl ComposerView {
     pub fn new(services: Services, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -230,6 +237,9 @@ impl ComposerView {
             v2: false,
             placeholder_stale: false,
             working: None,
+            hub_gen: 0,
+            working_key: None,
+            relay_cache: None,
             _subscriptions: subscriptions,
         };
         this.sync_key(window, cx);
@@ -681,6 +691,7 @@ impl ComposerView {
     }
 
     fn on_changes(&mut self, changes: &Changes, cx: &mut Context<Self>) {
+        self.hub_gen = self.hub_gen.wrapping_add(1);
         // §2.15: the queued-message line follows the connection.
         if changes.any(|ch| matches!(ch, Change::Connection)) {
             cx.notify();
@@ -1699,10 +1710,19 @@ impl Render for ComposerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let field_focused = self.input.read(cx).focus_handle(cx).is_focused(window);
         self.sync_chip_selection(field_focused, cx);
-        let working = self.working_member();
-        if working != self.working {
-            self.working = working;
-            self.placeholder_stale = true;
+        let wk = (
+            self.v2,
+            self.editing.is_some(),
+            self.key.clone(),
+            self.hub_gen,
+        );
+        if self.working_key.as_ref() != Some(&wk) {
+            let working = self.working_member();
+            if working != self.working {
+                self.working = working;
+                self.placeholder_stale = true;
+            }
+            self.working_key = Some(wk);
         }
         if std::mem::take(&mut self.placeholder_stale) {
             self.update_placeholder(window, cx);

@@ -12,15 +12,15 @@ mod source;
 use std::hash::{Hash, Hasher};
 
 use gpui::{
-    App, ElementId, InteractiveElement as _, IntoElement, Overflow, ParentElement as _,
+    App, ElementId, Entity, InteractiveElement as _, IntoElement, Overflow, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled as _, WhiteSpace,
     Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
     clipboard::Clipboard,
     text::{
-        InlineElement, InlineRenderContext, MarkdownNode, MarkdownParseContext, MarkdownPlugin,
-        TextView, TextViewStyle, markdown_ast,
+        InlineElement, InlineRenderContext, MarkdownExtensions, MarkdownNode, MarkdownParseContext,
+        MarkdownPlugin, TextView, TextViewState, TextViewStyle, markdown_ast,
     },
 };
 
@@ -113,6 +113,167 @@ pub fn message_body_marked(
     message_body_refs(id, text, mentions, edited, diagrams, None)
 }
 
+/// Memoized Markdown preprocessing and block-index scan for message bodies, so
+/// timeline scroll frames reuse the exact `SharedString` and `MdBlock` spans
+/// without re-scanning strings or re-running `markdown::to_mdast`.
+#[derive(Hash, PartialEq, Eq)]
+struct PrepKey {
+    text: SharedString,
+    mentions_hash: u64,
+    edited: bool,
+    streaming: bool,
+}
+
+type MdBlockRanges = std::sync::Arc<[(MdBlock, std::ops::Range<usize>)]>;
+
+struct PreparedBody {
+    source: SharedString,
+    inline: bool,
+    has_mentions: bool,
+    has_fences: bool,
+    has_pipes: bool,
+    diagram_fences: std::sync::Arc<[usize]>,
+    blocks: std::cell::OnceCell<MdBlockRanges>,
+}
+
+impl PreparedBody {
+    fn blocks(&self) -> &MdBlockRanges {
+        self.blocks
+            .get_or_init(|| std::sync::Arc::from(top_level_blocks(&self.source)))
+    }
+}
+
+#[derive(Default)]
+struct BodyCache {
+    /// Two-generation 512-entry LRU for finished messages (no sudden `clear()` cliff).
+    cur: std::collections::HashMap<PrepKey, std::rc::Rc<PreparedBody>>,
+    prev: std::collections::HashMap<PrepKey, std::rc::Rc<PreparedBody>>,
+    /// Separate small ring for streaming bodies so token bursts never evict finished rows.
+    stream: std::collections::VecDeque<(PrepKey, std::rc::Rc<PreparedBody>)>,
+}
+
+fn prepare_body(
+    text: SharedString,
+    mentions: &[MentionTarget],
+    edited: bool,
+    streaming: bool,
+) -> std::rc::Rc<PreparedBody> {
+    const GEN_CAP: usize = 512;
+    const STREAM_CAP: usize = 16;
+    thread_local! {
+        static CACHE: std::cell::RefCell<BodyCache> = std::cell::RefCell::new(BodyCache::default());
+    }
+    let mentions_hash = if text.contains('@') && !mentions.is_empty() {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for m in mentions {
+            m.name.hash(&mut h);
+            m.id.hash(&mut h);
+            m.me.hash(&mut h);
+        }
+        h.finish()
+    } else {
+        0
+    };
+    let key = PrepKey {
+        text,
+        mentions_hash,
+        edited,
+        streaming,
+    };
+    let cached = CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if streaming {
+            return c
+                .stream
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.clone());
+        }
+        if let Some(hit) = c.cur.get(&key).cloned() {
+            return Some(hit);
+        }
+        if let Some((k, hit)) = c.prev.remove_entry(&key) {
+            if c.cur.len() >= GEN_CAP {
+                c.prev = std::mem::replace(
+                    &mut c.cur,
+                    std::collections::HashMap::with_capacity(GEN_CAP),
+                );
+            }
+            c.cur.insert(k, hit.clone());
+            return Some(hit);
+        }
+        None
+    });
+    if let Some(hit) = cached {
+        return hit;
+    }
+    let raw = link_mentions(&fix_cjk_strong(&normalize_fences(&key.text)), mentions);
+    let marked = edited
+        .then(|| append_edited_mark(&raw, t::EDITED))
+        .flatten();
+    let inline = marked.is_some();
+    let source = SharedString::from(marked.unwrap_or(raw));
+    let has_mentions = source.contains(MENTION_SCHEME) || source.contains(MENTION_ME_SCHEME);
+    let has_fences = source.contains("```") || source.contains("~~~");
+    let has_pipes = source.contains('|');
+    let diagram_fences = std::sync::Arc::from(crate::diagrams::diagram_fences(&source, streaming));
+    let prepared = std::rc::Rc::new(PreparedBody {
+        source,
+        inline,
+        has_mentions,
+        has_fences,
+        has_pipes,
+        diagram_fences,
+        blocks: std::cell::OnceCell::new(),
+    });
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if streaming {
+            if c.stream.len() >= STREAM_CAP {
+                c.stream.pop_front();
+            }
+            c.stream.push_back((key, prepared.clone()));
+        } else {
+            if c.cur.len() >= GEN_CAP {
+                c.prev = std::mem::replace(
+                    &mut c.cur,
+                    std::collections::HashMap::with_capacity(GEN_CAP),
+                );
+            }
+            c.cur.insert(key, prepared.clone());
+        }
+    });
+    prepared
+}
+
+fn base_extensions(has_mentions: bool, inline_edited: bool) -> MarkdownExtensions {
+    use std::sync::OnceLock;
+    static MENTION_ONLY: OnceLock<MarkdownExtensions> = OnceLock::new();
+    static EDITED_ONLY: OnceLock<MarkdownExtensions> = OnceLock::new();
+    static BOTH: OnceLock<MarkdownExtensions> = OnceLock::new();
+    match (has_mentions, inline_edited) {
+        (false, false) => MarkdownExtensions::default(),
+        (true, false) => MENTION_ONLY
+            .get_or_init(|| MarkdownExtensions::default().plugin(MentionPlugin))
+            .clone(),
+        (false, true) => EDITED_ONLY
+            .get_or_init(|| MarkdownExtensions::default().plugin(EditedPlugin))
+            .clone(),
+        (true, true) => BOTH
+            .get_or_init(|| {
+                MarkdownExtensions::default()
+                    .plugin(MentionPlugin)
+                    .plugin(EditedPlugin)
+            })
+            .clone(),
+    }
+}
+
+fn shared_body_style() -> TextViewStyle {
+    static STYLE: std::sync::OnceLock<TextViewStyle> = std::sync::OnceLock::new();
+    STYLE.get_or_init(body_style).clone()
+}
+
 /// [`message_body_marked`] whose tables and code fences can be referenced (引用提问): `refs`
 /// names the message. Without it, or when the server does not take references, the body
 /// renders as before.
@@ -124,36 +285,209 @@ pub fn message_body_refs(
     diagrams: Option<&DiagramContext>,
     refs: Option<&crate::views::refs::markdown::RefsBody>,
 ) -> (TextView, bool) {
-    let text: SharedString = text.into();
-    let source = link_mentions(&fix_cjk_strong(&normalize_fences(&text)), mentions);
-    let marked = edited
-        .then(|| append_edited_mark(&source, t::EDITED))
-        .flatten();
-    let inline = marked.is_some();
-    let source = marked.unwrap_or(source);
-    let diagram_plugin = diagrams.map(|d| DiagramPlugin {
-        allowed: crate::diagrams::diagram_fences(&source, d.streaming),
-        message_id: d.message_id.clone(),
-        topic_id: d.topic_id.clone(),
-        // inc-refs: `md:<index>` of each fence (REFS §A2.1), counted in the stored body.
-        blocks: top_level_blocks(&source),
-        block_offset: refs.map_or(0, |r| r.block_offset),
-    });
+    let id = id.into();
+    build_message_body(text.into(), mentions, edited, diagrams, refs, |source| {
+        TextView::markdown(id, source.clone()).selectable(true)
+    })
+}
+
+struct RetainedCardBody {
+    state: Entity<TextViewState>,
+    source: SharedString,
+}
+
+#[derive(Default)]
+struct CardMarkdownCache {
+    cur: std::collections::HashMap<ElementId, RetainedCardBody>,
+    prev: std::collections::HashMap<ElementId, RetainedCardBody>,
+}
+
+impl gpui::Global for CardMarkdownCache {}
+
+impl CardMarkdownCache {
+    const GEN_CAP: usize = 128;
+
+    fn get_or_promote(&mut self, key: &ElementId) -> Option<&mut RetainedCardBody> {
+        if self.cur.contains_key(key) {
+            return self.cur.get_mut(key);
+        }
+        if let Some((k, v)) = self.prev.remove_entry(key) {
+            if self.cur.len() >= Self::GEN_CAP {
+                self.prev = std::mem::replace(
+                    &mut self.cur,
+                    std::collections::HashMap::with_capacity(Self::GEN_CAP),
+                );
+            }
+            return Some(self.cur.entry(k).or_insert(v));
+        }
+        None
+    }
+
+    fn insert(&mut self, key: ElementId, body: RetainedCardBody) {
+        if self.cur.len() >= Self::GEN_CAP {
+            self.prev = std::mem::replace(
+                &mut self.cur,
+                std::collections::HashMap::with_capacity(Self::GEN_CAP),
+            );
+        }
+        self.cur.insert(key, body);
+    }
+}
+
+fn card_body_state(id: ElementId, source: &SharedString, cx: &mut App) -> Entity<TextViewState> {
+    use gpui::AppContext as _;
+    if !cx.has_global::<CardMarkdownCache>() {
+        cx.set_global(CardMarkdownCache::default());
+    }
+    let hit = {
+        let cache = cx.global_mut::<CardMarkdownCache>();
+        cache.get_or_promote(&id).map(|entry| {
+            let same = (entry.source.as_ptr() == source.as_ptr()
+                && entry.source.len() == source.len())
+                || entry.source == *source;
+            if !same {
+                entry.source = source.clone();
+            }
+            (entry.state.clone(), same)
+        })
+    };
+    if let Some((state, same)) = hit {
+        if !same {
+            state.update(cx, |s, cx| s.set_text(source.as_str(), cx));
+        }
+        return state;
+    }
+    let initial = source.clone();
+    let state = cx.new(|cx| TextViewState::markdown(initial.as_str(), cx).selectable(true));
+    cx.global_mut::<CardMarkdownCache>().insert(
+        id,
+        RetainedCardBody {
+            state: state.clone(),
+            source: source.clone(),
+        },
+    );
+    state
+}
+
+#[cfg(test)]
+pub fn cached_card_body_id(id: &ElementId, cx: &App) -> Option<gpui::EntityId> {
+    let cache = cx.try_global::<CardMarkdownCache>()?;
+    cache
+        .cur
+        .get(id)
+        .or_else(|| cache.prev.get(id))
+        .map(|b| b.state.entity_id())
+}
+
+#[cfg(test)]
+pub fn cached_card_body_source(id: &ElementId, cx: &App) -> Option<SharedString> {
+    let cache = cx.try_global::<CardMarkdownCache>()?;
+    cache
+        .cur
+        .get(id)
+        .or_else(|| cache.prev.get(id))
+        .map(|b| b.source.clone())
+}
+
+/// Like [`message_body`], backed by an app-scoped bounded LRU of [`Entity<TextViewState>`]
+/// so card Markdown blocks inside virtualized timeline rows retain their parsed AST and
+/// syntax-highlighted code blocks when scrolled off-screen and back on-screen.
+pub fn message_body_cached(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    mentions: &[MentionTarget],
+    cx: &mut App,
+) -> TextView {
+    let id = id.into();
+    build_message_body(text.into(), mentions, false, None, None, |source| {
+        let state = card_body_state(id, source, cx);
+        TextView::new(&state).selectable(true)
+    })
+    .0
+}
+
+/// Like [`message_body_refs`], backed by a caller-retained [`Entity<TextViewState>`]
+/// so virtualized timeline rows keep their parsed Markdown AST, syntax-highlighted
+/// code blocks, and measured block heights across scroll frames.
+pub fn message_body_stateful(
+    text: impl Into<SharedString>,
+    mentions: &[MentionTarget],
+    edited: bool,
+    diagrams: Option<&DiagramContext>,
+    refs: Option<&crate::views::refs::markdown::RefsBody>,
+    state_for_source: impl FnOnce(&SharedString) -> Entity<TextViewState>,
+) -> (TextView, bool) {
+    build_message_body(text.into(), mentions, edited, diagrams, refs, |source| {
+        let state = state_for_source(source);
+        TextView::new(&state).selectable(true)
+    })
+}
+
+fn build_message_body(
+    text: SharedString,
+    mentions: &[MentionTarget],
+    edited: bool,
+    diagrams: Option<&DiagramContext>,
+    refs: Option<&crate::views::refs::markdown::RefsBody>,
+    make_view: impl FnOnce(&SharedString) -> TextView,
+) -> (TextView, bool) {
+    let streaming = diagrams.is_some_and(|d| d.streaming);
+    let prepared = prepare_body(text, mentions, edited, streaming);
+    let inline = prepared.inline;
+    let source = prepared.source.clone();
+    let block_offset = refs.map_or(0, |r| r.block_offset);
+    let diagram_plugin = diagrams
+        .filter(|_| !prepared.diagram_fences.is_empty())
+        .map(|d| DiagramPlugin {
+            allowed: prepared.diagram_fences.clone(),
+            message_id: d.message_id.clone(),
+            topic_id: d.topic_id.clone(),
+            // inc-refs: `md:<index>` of each fence (REFS §A2.1), counted in the stored body.
+            blocks: prepared.blocks().clone(),
+            block_offset,
+        });
     // --- inc-refs: tables and code fences can be referenced ---
     let refs = refs.filter(|r| !r.message_id.is_empty());
-    let table_plugin =
-        refs.map(|r| crate::views::refs::markdown::TablePlugin::new(r.clone(), &source));
-    let code_refs = refs.map(|r| (r.clone(), source.clone()));
+    let table_plugin = refs.filter(|_| prepared.has_pipes).and_then(|r| {
+        let blocks = prepared.blocks();
+        blocks.iter().any(|(k, _)| *k == MdBlock::Table).then(|| {
+            crate::views::refs::markdown::TablePlugin::with_blocks(r.clone(), blocks.clone())
+        })
+    });
+    let code_refs = refs
+        .filter(|_| prepared.has_fences)
+        .map(|r| (r.clone(), source.clone()));
     // --- end inc-refs ---
-    let view = TextView::markdown(id, source)
-        .selectable(true)
+    let mut extensions = base_extensions(prepared.has_mentions, inline);
+    if diagram_plugin.is_some() || table_plugin.is_some() {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        prepared.has_mentions.hash(&mut h);
+        inline.hash(&mut h);
+        if let Some(d) = &diagram_plugin {
+            1u8.hash(&mut h);
+            d.allowed.hash(&mut h);
+            d.message_id.hash(&mut h);
+            d.topic_id.hash(&mut h);
+            d.block_offset.hash(&mut h);
+        }
+        if let Some(tp) = &table_plugin {
+            2u8.hash(&mut h);
+            tp.body.message_id.hash(&mut h);
+            tp.body.block_offset.hash(&mut h);
+        }
+        if let Some(d) = diagram_plugin {
+            extensions = extensions.plugin(d);
+        }
+        if let Some(tp) = table_plugin {
+            extensions = extensions.plugin(tp);
+        }
+        extensions = extensions.parser_revision(h.finish().max(1));
+    }
+    let view = make_view(&source)
         .text_size(crate::theme::type_scale::MESSAGE.0)
         .line_height(crate::theme::type_scale::MESSAGE.1)
-        .style(body_style())
-        .plugin(MentionPlugin)
-        .plugin(EditedPlugin)
-        .when_some(diagram_plugin, |view, p| view.plugin(p))
-        .when_some(table_plugin, |view, p| view.plugin(p))
+        .style(shared_body_style())
+        .markdown_extensions(extensions)
         .code_block_actions(move |code, _window, cx| {
             let text = code.code();
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -289,10 +623,10 @@ pub struct DiagramContext {
 /// finished body as diagrams; every other fence stays a code block.
 struct DiagramPlugin {
     /// Byte offsets of the opening lines of the fences to draw.
-    allowed: Vec<usize>,
+    allowed: std::sync::Arc<[usize]>,
     message_id: String,
     topic_id: String,
-    blocks: Vec<(MdBlock, std::ops::Range<usize>)>,
+    blocks: MdBlockRanges,
     block_offset: usize,
 }
 
@@ -542,6 +876,16 @@ impl MarkdownPlugin for MentionPlugin {
     }
 }
 
+/// Whether the first strong letter of `text` is right to left (Hebrew,
+/// Arabic and their presentation forms): the paragraph's direction under
+/// `dir="auto"` (F15).
+pub fn starts_rtl(text: &str) -> bool {
+    text.chars().find(|c| c.is_alphabetic()).is_some_and(|c| {
+        matches!(c as u32,
+                0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -581,20 +925,150 @@ mod tests {
         assert_eq!(safe_link("example.com"), None);
         assert_eq!(safe_link("http:"), None);
     }
+
+    #[test]
+    fn prepare_body_caches_blocks_mentions_and_isolates_streaming_bursts() {
+        use super::{MdBlock, MentionTarget, prepare_body};
+        use std::rc::Rc;
+
+        // Empty input and plain text reuse the exact `PreparedBody` allocation.
+        let empty1 = prepare_body("".into(), &[], false, false);
+        let empty2 = prepare_body("".into(), &[], false, false);
+        assert!(Rc::ptr_eq(&empty1, &empty2));
+        assert_eq!(empty1.source.as_ref(), "");
+        assert!(!empty1.inline);
+
+        // Changing mention targets changes `@name` linking while plain text without `@` shares.
+        let m_a = [MentionTarget {
+            name: "Alice".into(),
+            id: "u1".into(),
+            me: false,
+        }];
+        let m_me = [MentionTarget {
+            name: "Alice".into(),
+            id: "u1".into(),
+            me: true,
+        }];
+        let plain_a = prepare_body("hello world".into(), &m_a, false, false);
+        let plain_me = prepare_body("hello world".into(), &m_me, false, false);
+        assert!(Rc::ptr_eq(&plain_a, &plain_me));
+
+        let at_a = prepare_body("hi @Alice".into(), &m_a, false, false);
+        let at_me = prepare_body("hi @Alice".into(), &m_me, false, false);
+        assert!(!Rc::ptr_eq(&at_a, &at_me));
+        assert_ne!(at_a.source, at_me.source);
+
+        // Edited mark: inline on paragraphs, non-inline after a code fence.
+        let ed_para = prepare_body("hello".into(), &[], true, false);
+        assert!(ed_para.inline);
+        let ed_code = prepare_body("```rs\nlet x = 1;\n```".into(), &[], true, false);
+        assert!(!ed_code.inline);
+
+        // Table + Mermaid diagram: `blocks()` is computed once and distinguishes streaming.
+        let rich = "| a | b |\n| - | - |\n| 1 | 2 |\n\n```mermaid\ngraph TD; A-->B;\n```";
+        let streaming = prepare_body(rich.into(), &[], false, true);
+        let finished = prepare_body(rich.into(), &[], false, false);
+        assert!(streaming.diagram_fences.is_empty());
+        assert_eq!(finished.diagram_fences.len(), 1);
+        let blocks1 = finished.blocks().clone();
+        let blocks2 = finished.blocks().clone();
+        assert!(std::sync::Arc::ptr_eq(&blocks1, &blocks2));
+        assert!(blocks1.iter().any(|(k, _)| *k == MdBlock::Table));
+
+        // 2,000 streaming token updates must NOT evict `finished` from the stationary cache.
+        for i in 0..2_000 {
+            let s = format!("streaming token {i}");
+            let _ = prepare_body(s.into(), &[], false, true);
+        }
+        let finished_after = prepare_body(rich.into(), &[], false, false);
+        assert!(Rc::ptr_eq(&finished, &finished_after));
+
+        // Rotating past 1,200 stationary entries keeps recently-touched entries via 2-gen promotion.
+        for i in 0..700 {
+            let _ = prepare_body(format!("msg-{i}").into(), &[], false, false);
+            if i == 550 {
+                // Touch `finished` while it sits in `prev` so it promotes to `cur`.
+                let promoted = prepare_body(rich.into(), &[], false, false);
+                assert!(Rc::ptr_eq(&finished, &promoted));
+            }
+        }
+        let still_hot = prepare_body(rich.into(), &[], false, false);
+        assert!(Rc::ptr_eq(&finished, &still_hot));
+    }
+
+    #[gpui::test]
+    fn card_markdown_cache_retains_state_across_offscreen_frames(cx: &mut gpui::TestAppContext) {
+        use gpui::{ElementId, IntoElement as _, ParentElement as _, Render, div};
+
+        cx.update(gpui_component::init);
+        struct Harness {
+            show: bool,
+            text: &'static str,
+        }
+        impl Render for Harness {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                if self.show {
+                    div()
+                        .child(super::message_body_cached(
+                            "card-md-test",
+                            self.text,
+                            &[],
+                            cx,
+                        ))
+                        .into_any_element()
+                } else {
+                    div().into_any_element()
+                }
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, _| Harness {
+            show: true,
+            text: "**结论：**`let x = 1;`",
+        });
+        cx.run_until_parked();
+        let key = ElementId::from("card-md-test");
+        let id1 = cx
+            .read(|app| super::cached_card_body_id(&key, app))
+            .expect("cached on first paint");
+
+        // Simulate scrolling off-screen: `Harness` renders an empty `div()`.
+        view.update(cx, |h, cx| {
+            h.show = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        // Scroll back on-screen: must reuse the exact same `Entity<TextViewState>`.
+        view.update(cx, |h, cx| {
+            h.show = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let id2 = cx
+            .read(|app| super::cached_card_body_id(&key, app))
+            .expect("retained across offscreen frame");
+        assert_eq!(id1, id2);
+
+        // Updating text updates the existing `TextViewState` in place without reallocating entity.
+        view.update(cx, |h, cx| {
+            h.text = "**结论：**`let x = 2;`";
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let id3 = cx
+            .read(|app| super::cached_card_body_id(&key, app))
+            .expect("retained on text update");
+        assert_eq!(id1, id3);
+    }
 }
 
 #[cfg(test)]
 mod text_tests;
-
-/// Whether the first strong letter of `text` is right to left (Hebrew,
-/// Arabic and their presentation forms): the paragraph's direction under
-/// `dir="auto"` (F15).
-pub fn starts_rtl(text: &str) -> bool {
-    text.chars().find(|c| c.is_alphabetic()).is_some_and(|c| {
-        matches!(c as u32,
-                0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF)
-    })
-}
 
 #[cfg(test)]
 mod rtl_tests {

@@ -16,8 +16,10 @@ use crate::{
     ui::{Sym, icon},
 };
 
+pub const EMOJI_COUNT: usize = 24;
+
 /// Emoji in the picker: the reactions a team uses most.
-pub const EMOJI: &[&str] = &[
+pub const EMOJI: &[&str; EMOJI_COUNT] = &[
     "👍", "👌", "🙏", "👏", "🎉", "✅", "❌", "👀", "🤔", "😂", "😅", "🙂", "😮", "😢", "🔥", "💯",
     "🚀", "⚠️", "📌", "💡", "☕", "🐛", "🛠️", "📎",
 ];
@@ -274,9 +276,29 @@ mod usage {
         sync::{Mutex, OnceLock},
     };
 
-    fn store() -> &'static Mutex<HashMap<String, u32>> {
-        static STORE: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
-        STORE.get_or_init(|| Mutex::new(load()))
+    use super::{EMOJI, EMOJI_COUNT, rank};
+
+    struct Store {
+        counts: HashMap<String, u32>,
+        ranked: [&'static str; EMOJI_COUNT],
+    }
+
+    fn compute_ranked(counts: &HashMap<String, u32>) -> [&'static str; EMOJI_COUNT] {
+        let vec = rank(EMOJI, |e| counts.get(e).copied().unwrap_or(0));
+        let mut arr = *EMOJI;
+        for (slot, e) in arr.iter_mut().zip(vec) {
+            *slot = e;
+        }
+        arr
+    }
+
+    fn store() -> &'static Mutex<Store> {
+        static STORE: OnceLock<Mutex<Store>> = OnceLock::new();
+        STORE.get_or_init(|| {
+            let counts = load();
+            let ranked = compute_ranked(&counts);
+            Mutex::new(Store { counts, ranked })
+        })
     }
 
     fn path() -> Option<PathBuf> {
@@ -293,22 +315,20 @@ mod usage {
             .unwrap_or_default()
     }
 
-    pub fn count(emoji: &str) -> u32 {
-        store()
-            .lock()
-            .map(|s| s.get(emoji).copied().unwrap_or(0))
-            .unwrap_or(0)
+    pub fn ranked_array() -> [&'static str; EMOJI_COUNT] {
+        store().lock().map(|s| s.ranked).unwrap_or(*EMOJI)
     }
 
     pub fn record(emoji: &str) {
         let Ok(mut s) = store().lock() else {
             return;
         };
-        *s.entry(emoji.to_string()).or_insert(0) += 1;
+        *s.counts.entry(emoji.to_string()).or_insert(0) += 1;
+        s.ranked = compute_ranked(&s.counts);
         let Some(path) = path() else {
             return;
         };
-        if let Ok(json) = serde_json::to_vec(&*s) {
+        if let Ok(json) = serde_json::to_vec(&s.counts) {
             if let Some(dir) = path.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
@@ -322,9 +342,14 @@ pub fn record_use(emoji: &str) {
     usage::record(emoji);
 }
 
+/// Zero-allocation copy of [`EMOJI`] ordered most-used first.
+pub fn ranked_array() -> [&'static str; EMOJI_COUNT] {
+    usage::ranked_array()
+}
+
 /// [`EMOJI`], the ones I use most first; ties keep the picker's order.
 pub fn ranked() -> Vec<&'static str> {
-    rank(EMOJI, usage::count)
+    usage::ranked_array().to_vec()
 }
 
 fn rank(emoji: &[&'static str], count: impl Fn(&str) -> u32) -> Vec<&'static str> {

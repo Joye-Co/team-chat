@@ -71,9 +71,25 @@ pub fn tile_path(character: CharacterId, look: Look, size: Pixels) -> SharedStri
 /// bundled 32 pt art over a 28 pt tile was a 64 px bitmap squeezed into 56
 /// device pixels, which reads soft.
 pub fn tile_image(character: CharacterId, look: Look, size: Pixels, scale: f32) -> Img {
-    img(device_path(tile_path(character, look, size), size, scale))
-        .size(size)
-        .flex_none()
+    let px = (f32::from(size) * scale.max(1.)).ceil().max(1.) as u32;
+    let key = (character, look, bundled_size(size), px);
+    thread_local! {
+        static PATHS: std::cell::RefCell<HashMap<(CharacterId, Look, u32, u32), SharedString>> =
+            std::cell::RefCell::new(HashMap::new());
+    }
+    let path = PATHS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(hit) = cache.get(&key) {
+            return hit.clone();
+        }
+        if cache.len() >= 1024 {
+            cache.clear();
+        }
+        let p = device_path(tile_path(character, look, size), size, scale);
+        cache.insert(key, p.clone());
+        p
+    });
+    img(path).size(size).flex_none()
 }
 
 /// `path` with the device pixel width the loader rasterizes at (`…svg@56`).

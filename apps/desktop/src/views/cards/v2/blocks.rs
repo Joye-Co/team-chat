@@ -243,7 +243,7 @@ fn is_passed_check(b: &CardV2Block) -> bool {
 
 /// The blocks of a done card in reading order: its 产出 first, then the rest as sent; the
 /// passed checks come back apart, to fold into one line.
-fn done_order<'a>(blocks: Vec<&'a CardV2Block>) -> (Vec<&'a CardV2Block>, Vec<&'a CardV2Block>) {
+fn done_order(blocks: Vec<&CardV2Block>) -> (Vec<&CardV2Block>, Vec<&CardV2Block>) {
     let mut first = Vec::new();
     let mut rest = Vec::new();
     let mut folded = Vec::new();
@@ -433,16 +433,26 @@ pub(crate) fn block(
     let k = theme::colors(cx);
     match b {
         // Bots write Markdown here, like in a message: draw it the same way.
-        CardV2Block::Text { text, .. } => div()
-            .w_full()
-            .text_size(crate::ui::native::tokens::text::UI.0)
-            .line_height(px(22.))
-            .text_color(k.ink_2)
-            .child(
-                crate::markdown::message_body(ctx.id(format!("text-{ix}")), text.clone(), &[])
-                    .w_full(),
-            )
-            .into_any_element(),
+        CardV2Block::Text { id, text, .. } => {
+            let text_id = if !id.is_empty() {
+                if ix < 1_000_000 {
+                    ctx.id(format!("text-id-{id}"))
+                } else {
+                    ctx.id(format!("text-gone-{id}-{ix}"))
+                }
+            } else {
+                ctx.id(format!("text-{ix}"))
+            };
+            div()
+                .w_full()
+                .text_size(crate::ui::native::tokens::text::UI.0)
+                .line_height(px(22.))
+                .text_color(k.ink_2)
+                .child(
+                    crate::markdown::message_body_cached(text_id, text.clone(), &[], cx).w_full(),
+                )
+                .into_any_element()
+        }
         CardV2Block::Fields { fields, .. } => fields_grid(fields, cx),
         CardV2Block::Table { columns, rows, .. } => {
             // 引用提问: cells, rows and columns (REFS §A2.2, R4).
@@ -661,7 +671,7 @@ pub(crate) fn table_with_refs(
             .when(num, |el| el.justify_end())
             .when_some(pct, |el, p| {
                 el.child(div().w(m::TABLE_PCT_BAR).child(ui::native::determinate_bar(
-                    (p / 100.).clamp(0., 1.) as f32,
+                    (p / 100.).clamp(0., 1.),
                     None,
                     cx,
                 )))

@@ -16,11 +16,14 @@ use crate::{
 };
 
 pub struct Pages {
-    pub desk: Entity<DeskPage>,
-    pub topic: Entity<TopicPage>,
-    pub group: Entity<GroupPage>,
-    pub members: Entity<MembersPage>,
-    pub artifact: Entity<ArtifactPage>,
+    services: Services,
+    timeline: Entity<TimelineView>,
+    composer: Entity<ComposerView>,
+    desk: Option<Entity<DeskPage>>,
+    topic: Option<Entity<TopicPage>>,
+    group: Option<Entity<GroupPage>>,
+    members: Option<Entity<MembersPage>>,
+    artifact: Option<Entity<ArtifactPage>>,
 }
 
 impl Pages {
@@ -28,28 +31,59 @@ impl Pages {
         services: &Services,
         timeline: Entity<TimelineView>,
         composer: Entity<ComposerView>,
-        cx: &mut App,
     ) -> Self {
         Self {
-            desk: cx.new(|cx| DeskPage::new(services.clone(), cx)),
-            group: cx.new(|cx| GroupPage::new(services.clone(), composer.clone(), cx)),
-            topic: cx.new(|cx| TopicPage::new(services.clone(), timeline, composer, cx)),
-            members: cx.new(|cx| MembersPage::new(services.clone(), cx)),
-            artifact: cx.new(|cx| ArtifactPage::new(services.clone(), cx)),
+            services: services.clone(),
+            timeline,
+            composer,
+            desk: None,
+            topic: None,
+            group: None,
+            members: None,
+            artifact: None,
         }
     }
 
-    /// The title bar spec and the body of `page`.
-    pub fn parts(&self, page: Page, cx: &App) -> (TitleBarSpec, AnyView) {
+    fn ensure(&mut self, page: Page, cx: &mut App) {
+        let s = &self.services;
+        match page {
+            Page::Desk => {
+                self.desk
+                    .get_or_insert_with(|| cx.new(|cx| DeskPage::new(s.clone(), cx)));
+            }
+            Page::Topic => {
+                let (tl, comp) = (self.timeline.clone(), self.composer.clone());
+                self.topic
+                    .get_or_insert_with(|| cx.new(|cx| TopicPage::new(s.clone(), tl, comp, cx)));
+            }
+            Page::Group => {
+                let comp = self.composer.clone();
+                self.group
+                    .get_or_insert_with(|| cx.new(|cx| GroupPage::new(s.clone(), comp, cx)));
+            }
+            Page::Members => {
+                self.members
+                    .get_or_insert_with(|| cx.new(|cx| MembersPage::new(s.clone(), cx)));
+            }
+            Page::Artifacts | Page::Artifact => {
+                self.artifact
+                    .get_or_insert_with(|| cx.new(|cx| ArtifactPage::new(s.clone(), cx)));
+            }
+        }
+    }
+
+    /// The title bar spec and the body of `page` (lazily constructed on first visit).
+    pub fn parts(&mut self, page: Page, cx: &mut App) -> (TitleBarSpec, AnyView) {
+        self.ensure(page, cx);
         fn of<T: PageView>(e: &Entity<T>, cx: &App) -> (TitleBarSpec, AnyView) {
             (e.read(cx).title_bar(cx), e.clone().into())
         }
         match page {
-            Page::Desk => of(&self.desk, cx),
-            Page::Topic => of(&self.topic, cx),
-            Page::Group => of(&self.group, cx),
-            Page::Members => of(&self.members, cx),
-            Page::Artifacts | Page::Artifact => of(&self.artifact, cx),
+            Page::Desk => of(self.desk.as_ref().unwrap(), cx),
+            Page::Topic => of(self.topic.as_ref().unwrap(), cx),
+            Page::Group => of(self.group.as_ref().unwrap(), cx),
+            Page::Members => of(self.members.as_ref().unwrap(), cx),
+            Page::Artifacts | Page::Artifact => of(self.artifact.as_ref().unwrap(), cx),
         }
     }
 
@@ -59,22 +93,27 @@ impl Pages {
     /// the title starts; `active` is false in an inactive window.
     #[allow(clippy::too_many_arguments)]
     pub fn render(
-        &self,
+        &mut self,
         page: Page,
         open: &RightPane,
         leading: Pixels,
         active: bool,
         services: &Services,
         window: &mut Window,
-        cx: &App,
+        cx: &mut App,
     ) -> AnyElement {
         let k = super::chrome::colors(cx);
         let (spec, body) = self.parts(page, cx);
         // pages track: a page with its own title bars gets none from here.
         let own_header = match page {
-            Page::Group => self.group.read(cx).draws_own_header(cx),
-            Page::Members => self.members.read(cx).draws_own_header(cx),
-            Page::Artifacts | Page::Artifact => self.artifact.read(cx).draws_own_header(cx),
+            Page::Group => self.group.as_ref().unwrap().read(cx).draws_own_header(cx),
+            Page::Members => self.members.as_ref().unwrap().read(cx).draws_own_header(cx),
+            Page::Artifacts | Page::Artifact => self
+                .artifact
+                .as_ref()
+                .unwrap()
+                .read(cx)
+                .draws_own_header(cx),
             Page::Desk | Page::Topic => false,
         };
         let toolbar = !own_header && spec != TitleBarSpec::default();

@@ -54,6 +54,7 @@ const TOPIC_FILES_SCAN: usize = 1000;
 #[derive(Default)]
 pub struct FilesState {
     inner: Mutex<Inner>,
+    jobs_stamp: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Default)]
@@ -124,9 +125,19 @@ impl FilesState {
         lock(&self.inner)
     }
 
+    pub(super) fn jobs_stamp(&self) -> u64 {
+        self.jobs_stamp.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(super) fn bump_jobs(&self) {
+        self.jobs_stamp
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
     /// Forgets everything of the signed-in account (sign-in and sign-out).
     pub fn reset(&self) {
         *self.inner() = Inner::default();
+        self.bump_jobs();
     }
 }
 
@@ -395,19 +406,15 @@ impl CoreProvider {
     /// Starts an upload job for the listed files of the draft. Returns the
     /// job id (used as the message's client id), or `None` when the draft
     /// has none of these files.
-    #[allow(clippy::too_many_arguments)] // the fields of one draft message
     // --- inc-refs ---
-    /// Gives a queued upload job the references its message carries.
-    pub(super) fn set_job_refs(&self, job_id: &str, refs: Vec<proto::BlockRefInput>) {
-        if let Some(job) = self
-            .files()
+    /// The queued references of an in-flight upload job, if `job_id` is one.
+    pub(super) fn job_block_refs(&self, job_id: &str) -> Option<Vec<proto::BlockRefInput>> {
+        self.files()
             .inner()
             .jobs
-            .iter_mut()
+            .iter()
             .find(|j| j.id == job_id)
-        {
-            job.block_refs = Some(refs);
-        }
+            .and_then(|j| j.block_refs.clone())
     }
     // --- end inc-refs ---
 
@@ -421,6 +428,7 @@ impl CoreProvider {
         body: String,
         mentions: Vec<String>,
         quote_of: Option<String>,
+        block_refs: Option<Vec<proto::BlockRefInput>>,
     ) -> Option<String> {
         let draft = self.shared.drafts.get(key);
         let files: Vec<JobFile> = draft
@@ -442,7 +450,7 @@ impl CoreProvider {
             mentions,
             quote_of,
             files,
-            block_refs: None,
+            block_refs,
             created_at: chat_core::now_ms() as i64,
             failed: false,
             running: false,
@@ -457,6 +465,7 @@ impl CoreProvider {
                 .insert(upload_key(&id, i), TransferState::Queued);
         }
         self.files().inner().jobs.push(job);
+        self.files().bump_jobs();
         let mut changes = vec![Change::Messages {
             group_id: key.group_id.clone(),
             topic_id: topic.unwrap_or_else(|| convert::pending_topic_id(&id)),
@@ -484,6 +493,7 @@ impl CoreProvider {
     fn update_job(&self, id: &str, f: impl FnOnce(&mut UploadJob)) {
         if let Some(j) = self.files().inner().jobs.iter_mut().find(|j| j.id == id) {
             f(j);
+            self.files().bump_jobs();
         }
     }
 
@@ -508,6 +518,7 @@ impl CoreProvider {
             j.run += 1;
             j.run
         };
+        self.files().bump_jobs();
         let this = self.clone();
         let id = id.to_string();
         chat_core::background().spawn(async move {
@@ -762,6 +773,7 @@ impl CoreProvider {
                         // The job's pending topic now follows the queued send.
                         s.aliases
                             .insert(view_topic.clone(), convert::pending_topic_id(&cid));
+                        self.bump_aliases();
                     }
                 }
                 {
@@ -771,6 +783,7 @@ impl CoreProvider {
                         i.transfers.remove(&upload_key(id, n));
                     }
                 }
+                self.files().bump_jobs();
                 let real_topic = topic_id.unwrap_or_else(|| convert::pending_topic_id(&cid));
                 self.emit(vec![
                     Change::Messages {
@@ -833,6 +846,7 @@ impl CoreProvider {
             }
             job
         };
+        self.files().bump_jobs();
         self.emit(vec![
             Change::Messages {
                 group_id: job.group_id.clone(),
@@ -1152,12 +1166,18 @@ impl CoreProvider {
         if convert::pending_cid(&real).is_some() {
             return Vec::new();
         }
-        a.client
+        if let Some(cached) = self.cached_topic_artifacts(&real, topic_id) {
+            return cached;
+        }
+        let out: Vec<ArtifactSummary> = a
+            .client
             .artifacts(&real)
             .unwrap_or_default()
             .iter()
             .map(|x| artifact_summary(x, topic_id))
-            .collect()
+            .collect();
+        self.remember_topic_artifacts(&real, &out);
+        out
     }
 
     pub(super) fn refresh_artifacts_inner(&self, group_id: &str, topic_id: &str) {
@@ -1181,33 +1201,53 @@ impl CoreProvider {
 
     pub(super) fn artifact_inner(&self, artifact_id: &str) -> Option<ArtifactDetail> {
         let a = self.account()?;
-        let row = a.client.artifact(artifact_id).ok().flatten()?;
-        Some(ArtifactDetail {
-            summary: artifact_summary(&row.artifact, &row.artifact.topic_id),
-            group_id: row.artifact.group_id.clone(),
-            versions: row
-                .versions
-                .iter()
-                .map(|v| ArtifactVersionInfo {
-                    version: v.version,
-                    note: v.note.clone(),
-                    created_by: v.created_by.clone(),
-                    created_at: v.created_at.min(i64::MAX as u64) as i64,
-                    // --- v11/media ---
-                    entry: v.entry.clone(),
-                    files: v
-                        .files
-                        .iter()
-                        .map(|f| crate::data::ArtifactVersionFile {
-                            path: f.path.clone(),
-                            size: f.size,
-                            mime: f.mime.clone(),
-                        })
-                        .collect(),
-                    // --- end v11/media ---
-                })
-                .collect(),
-        })
+        let key = (self.generation(), a.client.store().revision());
+        {
+            let guard = lock(&self.shared.core_cache.artifact_by_id);
+            if guard.0 == key
+                && let Some(cached) = guard.1.get(artifact_id)
+            {
+                return cached.clone();
+            }
+        }
+        let out = a
+            .client
+            .artifact(artifact_id)
+            .ok()
+            .flatten()
+            .map(|row| ArtifactDetail {
+                summary: artifact_summary(&row.artifact, &row.artifact.topic_id),
+                group_id: row.artifact.group_id.clone(),
+                versions: row
+                    .versions
+                    .iter()
+                    .map(|v| ArtifactVersionInfo {
+                        version: v.version,
+                        note: v.note.clone(),
+                        created_by: v.created_by.clone(),
+                        created_at: v.created_at.min(i64::MAX as u64) as i64,
+                        // --- v11/media ---
+                        entry: v.entry.clone(),
+                        files: v
+                            .files
+                            .iter()
+                            .map(|f| crate::data::ArtifactVersionFile {
+                                path: f.path.clone(),
+                                size: f.size,
+                                mime: f.mime.clone(),
+                            })
+                            .collect(),
+                        // --- end v11/media ---
+                    })
+                    .collect(),
+            });
+        let mut guard = lock(&self.shared.core_cache.artifact_by_id);
+        if guard.0 != key || guard.1.len() >= 1024 {
+            guard.0 = key;
+            guard.1.clear();
+        }
+        guard.1.insert(artifact_id.to_string(), out.clone());
+        out
     }
 
     pub(super) fn request_artifact_inner(&self, group_id: &str, topic_id: &str, artifact_id: &str) {

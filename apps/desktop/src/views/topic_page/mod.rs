@@ -23,7 +23,7 @@ use crate::{
     ui::native::BadgeState,
     views::{
         composer::ComposerView,
-        shell::{PageView, TitleBarSpec, TitleButton, TitleButtonKind, TitleStyle, panes::watch},
+        shell::{PageView, TitleBarSpec, TitleButton, TitleButtonKind, TitleStyle},
         timeline::{TimelineView, v2 as timeline_v2},
     },
 };
@@ -34,6 +34,8 @@ pub struct TopicPage {
     composer: Entity<ComposerView>,
     /// Usable: the 按顺序做 bar at the top of the column.
     relay_strip: Entity<relay_strip::RelayStrip>,
+    last_cards_shown: std::collections::BTreeSet<String>,
+    pinned_cache: Option<((String, String), Option<pinned::Pinned>)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -50,9 +52,54 @@ impl TopicPage {
             t.set_v2(true, cx);
         });
         composer.update(cx, |c, cx| c.set_v2(true, cx));
-        let mut subscriptions = watch(&services, cx);
+        let mut subscriptions = vec![
+            cx.subscribe(
+                &services.hub,
+                |this, _, changes: &crate::app::Changes, cx| {
+                    use crate::data::Change;
+                    let open = this.services.nav.read(cx).topic.clone();
+                    let relevant = changes.any(|c| match (c, &open) {
+                        (
+                            Change::Messages { group_id, topic_id }
+                            | Change::Artifacts { group_id, topic_id }
+                            | Change::Runs { group_id, topic_id },
+                            Some((g, t)),
+                        ) => group_id == g && topic_id == t,
+                        (
+                            Change::Topics { group_id } | Change::TopicDeleted { group_id, .. },
+                            Some((g, _)),
+                        ) => group_id == g,
+                        (
+                            Change::Members
+                            | Change::Groups
+                            | Change::Session
+                            | Change::Connection
+                            | Change::Todo,
+                            _,
+                        ) => true,
+                        _ => false,
+                    });
+                    if relevant {
+                        this.pinned_cache = None;
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.observe(&services.nav, |this, _, cx| {
+                this.pinned_cache = None;
+                cx.notify();
+            }),
+        ];
         // R2-09: the pinned banner gives way while its card is on screen.
-        subscriptions.push(cx.observe(&timeline, |_, _, cx| cx.notify()));
+        // Only notify when the visible card set changes (not on row hover!).
+        let last_cards_shown = timeline.read(cx).cards_shown_set().clone();
+        subscriptions.push(cx.observe(&timeline, |this, timeline, cx| {
+            let now = timeline.read(cx).cards_shown_set();
+            if *now != this.last_cards_shown {
+                this.last_cards_shown = now.clone();
+                cx.notify();
+            }
+        }));
         let relay_strip = cx.new(|cx| relay_strip::RelayStrip::new(services.clone(), cx));
         Self {
             _subscriptions: subscriptions,
@@ -60,6 +107,8 @@ impl TopicPage {
             timeline,
             composer,
             relay_strip,
+            last_cards_shown,
+            pinned_cache: None,
         }
     }
 }

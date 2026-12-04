@@ -68,7 +68,10 @@ mod relay;
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -206,6 +209,41 @@ struct Shared {
     snapshots: snapshot::SnapshotCache,
     /// Usable: why the server refused a message as 按顺序做 (`provider/relay.rs`).
     relay: relay::RelayCache,
+    /// Bumped when an avatar file lands on disk.
+    avatar_stamp: AtomicU64,
+    /// Bumped when `State::aliases` changes.
+    aliases_stamp: AtomicU64,
+    /// Read-through cache for `session()`, `members()`, `member()`, `groups()` and `topics()`.
+    core_cache: CoreCache,
+}
+
+type DirCacheKey = (u64, u64, u64);
+type StoreCacheKey = (u64, u64);
+type TopicCacheKey = (u64, u64, u64, u64);
+type SideChatSet = HashSet<(GroupId, crate::data::TopicId)>;
+type TopicsByGroup = HashMap<String, Arc<[Topic]>>;
+type TopicById = HashMap<(String, String), Option<Topic>>;
+type ArtifactById = HashMap<String, Option<ArtifactDetail>>;
+type QuotedById = HashMap<(String, String), Option<crate::data::QuotedMessage>>;
+type BotSignalsKey = (String, usize, usize);
+type BotSignalsMap = HashMap<BotSignalsKey, (HashSet<MemberId>, HashSet<MemberId>)>;
+
+#[derive(Default)]
+struct CoreCache {
+    directory: Mutex<Option<(DirCacheKey, Arc<DirectorySnap>)>>,
+    groups: Mutex<Option<(StoreCacheKey, Arc<[GroupSummary]>)>>,
+    side_chats: Mutex<Option<(StoreCacheKey, Arc<SideChatSet>)>>,
+    topics: Mutex<(TopicCacheKey, TopicsByGroup)>,
+    topic_by_id: Mutex<(TopicCacheKey, TopicById)>,
+    artifact_by_id: Mutex<(StoreCacheKey, ArtifactById)>,
+    quoted_by_id: Mutex<(StoreCacheKey, QuotedById)>,
+    bot_signals: Mutex<(StoreCacheKey, BotSignalsMap)>,
+}
+
+struct DirectorySnap {
+    rows: Vec<Member>,
+    by_id: HashMap<String, usize>,
+    me: Member,
 }
 
 /// [`ChatProvider`] on chat-core. Cheap to clone.
@@ -248,6 +286,9 @@ impl CoreProvider {
                 refs: refs::RefsCache::default(),
                 snapshots: snapshot::SnapshotCache::default(),
                 relay: relay::RelayCache::default(),
+                avatar_stamp: AtomicU64::new(1),
+                aliases_stamp: AtomicU64::new(1),
+                core_cache: CoreCache::default(),
             }),
         });
         provider.state().saved = session::load_accounts(&provider.shared.config.data_root);
@@ -255,6 +296,19 @@ impl CoreProvider {
             provider.restore();
         }
         provider
+    }
+
+    pub(super) fn bump_aliases(&self) {
+        self.shared.aliases_stamp.fetch_add(1, Ordering::Release);
+    }
+
+    fn topic_cache_key(&self, a: &Account) -> TopicCacheKey {
+        (
+            self.state().generation,
+            a.client.store().revision(),
+            self.shared.files.jobs_stamp(),
+            self.shared.aliases_stamp.load(Ordering::Acquire),
+        )
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -554,6 +608,7 @@ impl CoreProvider {
             s.deferred.clear();
             s.generation
         };
+        self.bump_aliases();
         self.shared.files.reset();
         self.shared.cards.clear();
         self.shared.cards_v2.clear();
@@ -584,6 +639,7 @@ impl CoreProvider {
             s.navigation = None;
             s.account.take()
         };
+        self.bump_aliases();
         self.shared.drafts.clear_all();
         self.shared.files.reset();
         self.shared.cards.clear();
@@ -891,7 +947,8 @@ impl CoreProvider {
                     self.draft_changed(&key, false);
                     out.push(Change::Draft { key });
                 }
-                self.shared.cards_v2.forget_topic(&topic_id);
+                self.shared.cards.forget_topic(&topic_id, None);
+                self.shared.cards_v2.forget_topic(&topic_id, None);
                 out.extend([
                     Change::TopicDeleted {
                         group_id: group_id.clone(),
@@ -903,8 +960,10 @@ impl CoreProvider {
                 ]);
             }
             ClientUpdate::MessagesChanged { group_id, topic_id } => {
-                // --- cards v2 track: an edit replaces a card in place ---
-                self.shared.cards_v2.forget_topic(&topic_id);
+                // --- cards v1/v2: an edit replaces a card in place (skip `message.delta` ticks) ---
+                let rev = self.account().map(|a| a.client.store().revision());
+                self.shared.cards.forget_topic(&topic_id, rev);
+                self.shared.cards_v2.forget_topic(&topic_id, rev);
                 out.push(Change::Messages { group_id, topic_id });
             }
             ClientUpdate::HistoryLoaded {
@@ -946,6 +1005,7 @@ impl CoreProvider {
                     }
                     if is_root {
                         s.aliases.insert(pending.clone(), topic_id.clone());
+                        self.bump_aliases();
                     }
                     let (ready, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut s.deferred)
                         .into_iter()
@@ -1135,7 +1195,10 @@ impl CoreProvider {
             let this = self.clone();
             chat_core::background().spawn(async move {
                 match handle.await {
-                    Ok(Ok(Some(_))) => this.emit(vec![Change::Members, Change::Groups]),
+                    Ok(Ok(Some(_))) => {
+                        this.shared.avatar_stamp.fetch_add(1, Ordering::Release);
+                        this.emit(vec![Change::Members, Change::Groups]);
+                    }
                     Ok(Ok(None)) => {}
                     Ok(Err(e)) => tracing::warn!(error = %e, "avatar download failed"),
                     Err(e) => tracing::warn!(error = %e, "avatar task failed"),
@@ -1143,6 +1206,40 @@ impl CoreProvider {
             });
         }
         None
+    }
+
+    fn directory_snap(&self, a: &Account) -> Arc<DirectorySnap> {
+        let key = (
+            self.state().generation,
+            a.client.store().revision(),
+            self.shared.avatar_stamp.load(Ordering::Acquire),
+        );
+        if let Some((k, snap)) = lock(&self.shared.core_cache.directory).as_ref()
+            && *k == key
+        {
+            return snap.clone();
+        }
+        let raw = a.client.members().unwrap_or_default();
+        let mut rows = Vec::with_capacity(raw.len());
+        let mut by_id = HashMap::with_capacity(raw.len());
+        for (i, m) in raw.iter().enumerate() {
+            let mut out = convert::member(m, false);
+            out.avatar_url = self.avatar_file(a, m);
+            by_id.insert(out.id.clone(), i);
+            rows.push(out);
+        }
+        let mut me = match by_id.get(&a.me.id).and_then(|&i| rows.get(i)).cloned() {
+            Some(m) => m,
+            None => {
+                let mut m = convert::member(&a.me, true);
+                m.avatar_url = self.avatar_file(a, &a.me);
+                m
+            }
+        };
+        me.online = true;
+        let snap = Arc::new(DirectorySnap { rows, by_id, me });
+        *lock(&self.shared.core_cache.directory) = Some((key, snap.clone()));
+        snap
     }
 
     fn group_of_topic(&self, topic_id: &str) -> Option<String> {
@@ -1231,16 +1328,10 @@ fn open_client(
 
 impl ChatProvider for CoreProvider {
     fn session(&self) -> SessionState {
-        // `avatar_file` takes the state lock, so read the account first.
         if let Some(a) = self.account() {
-            // The cached row has my latest name, 岗位 and avatar.
-            let me = a.client.member(&a.me.id).ok().flatten();
-            let row = me.as_ref().unwrap_or(&a.me);
-            // Views draw only the downloaded file, like `members()`.
-            let mut me = convert::member(row, true);
-            me.avatar_url = self.avatar_file(&a, row);
+            let snap = self.directory_snap(&a);
             return SessionState::SignedIn {
-                me,
+                me: snap.me.clone(),
                 server_url: a.server_url.clone(),
             };
         }
@@ -1350,24 +1441,24 @@ impl ChatProvider for CoreProvider {
         let Some(a) = self.account() else {
             return Vec::new();
         };
+        let snap = self.directory_snap(&a);
         let online: HashSet<String> = a.client.online_members().into_iter().collect();
-        a.client
-            .members()
-            .unwrap_or_default()
-            .iter()
-            .map(|m| {
-                let mut out = convert::member(m, online.contains(&m.id) || m.id == a.me.id);
-                out.avatar_url = self.avatar_file(&a, m);
-                out
-            })
-            .collect()
+        let mut out = snap.rows.clone();
+        for m in &mut out {
+            m.online = m.id == a.me.id || online.contains(&m.id);
+        }
+        out
     }
 
     fn member(&self, id: &str) -> Option<Member> {
         let a = self.account()?;
-        let m = a.client.member(id).ok().flatten()?;
-        let mut out = convert::member(&m, m.id == a.me.id || a.client.is_online(id));
-        out.avatar_url = self.avatar_file(&a, &m);
+        let snap = self.directory_snap(&a);
+        let mut out = snap
+            .by_id
+            .get(id)
+            .and_then(|&i| snap.rows.get(i))
+            .cloned()?;
+        out.online = out.id == a.me.id || a.client.is_online(id);
         Some(out)
     }
 
@@ -1375,13 +1466,13 @@ impl ChatProvider for CoreProvider {
         let Some(a) = self.account() else {
             return Vec::new();
         };
-        let names: HashMap<String, String> = a
-            .client
-            .members()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|m| (m.id, m.name))
-            .collect();
+        let key = (self.state().generation, a.client.store().revision());
+        if let Some((k, list)) = lock(&self.shared.core_cache.groups).as_ref()
+            && *k == key
+        {
+            return list.to_vec();
+        }
+        let dir = self.directory_snap(&a);
         let mut out: Vec<GroupSummary> = a
             .client
             .groups()
@@ -1389,7 +1480,14 @@ impl ChatProvider for CoreProvider {
             .iter()
             // A 群 or 私聊 I hid leaves the sidebar until someone else writes there.
             .filter(|row| !row.hidden)
-            .map(|row| convert::group(row, &a.me.id, |id| names.get(id).cloned()))
+            .map(|row| {
+                convert::group(row, &a.me.id, |id| {
+                    dir.by_id
+                        .get(id)
+                        .and_then(|&i| dir.rows.get(i))
+                        .map(|m| m.name.clone())
+                })
+            })
             .collect();
         // A topic I just started counts as activity.
         for g in out.iter_mut() {
@@ -1403,32 +1501,90 @@ impl ChatProvider for CoreProvider {
             }
         }
         out.sort_by_key(|x| std::cmp::Reverse(x.last_activity_at));
+        *lock(&self.shared.core_cache.groups) = Some((key, Arc::from(out.as_slice())));
         out
     }
 
     fn topics(&self, group_id: &str) -> Vec<Topic> {
-        match self.account() {
-            Some(a) => self.topics_of(&a, group_id),
-            None => Vec::new(),
+        let Some(a) = self.account() else {
+            return Vec::new();
+        };
+        let key = self.topic_cache_key(&a);
+        {
+            let guard = lock(&self.shared.core_cache.topics);
+            if guard.0 == key
+                && let Some(list) = guard.1.get(group_id)
+            {
+                return list.to_vec();
+            }
         }
+        let out = self.topics_of(&a, group_id);
+        let mut guard = lock(&self.shared.core_cache.topics);
+        if guard.0 != key || guard.1.len() >= 256 {
+            guard.0 = key;
+            guard.1.clear();
+        }
+        guard
+            .1
+            .insert(group_id.to_string(), Arc::from(out.as_slice()));
+        out
     }
 
     fn topic(&self, group_id: &str, topic_id: &str) -> Option<Topic> {
         let a = self.account()?;
-        let real = self.resolve_topic(topic_id);
-        if let Some(cid) = pending_cid(&real) {
-            if let Some(t) = self.job_topic_of(cid, &a.me.id) {
-                return Some(t);
+        let key = self.topic_cache_key(&a);
+        let lookup = (group_id.to_string(), topic_id.to_string());
+        {
+            let guard = lock(&self.shared.core_cache.topic_by_id);
+            if guard.0 == key
+                && let Some(cached) = guard.1.get(&lookup)
+            {
+                return cached.clone();
             }
-            let item = a.client.store().outbox_get(cid).ok().flatten()?;
-            return convert::pending_topic(&item, &a.me.id);
         }
-        let row = a.client.store().topic(&real).ok().flatten()?;
-        (row.topic.group_id == group_id).then(|| convert::topic(&row))
+        let real = self.resolve_topic(topic_id);
+        let out = if let Some(cid) = pending_cid(&real) {
+            self.job_topic_of(cid, &a.me.id).or_else(|| {
+                let item = a.client.store().outbox_get(cid).ok().flatten()?;
+                convert::pending_topic(&item, &a.me.id)
+            })
+        } else {
+            a.client
+                .store()
+                .topic(&real)
+                .ok()
+                .flatten()
+                .and_then(|row| (row.topic.group_id == group_id).then(|| convert::topic(&row)))
+        };
+        let mut guard = lock(&self.shared.core_cache.topic_by_id);
+        if guard.0 != key || guard.1.len() >= 2048 {
+            guard.0 = key;
+            guard.1.clear();
+        }
+        guard.1.insert(lookup, out.clone());
+        out
     }
 
     fn todo(&self) -> Vec<TodoItem> {
         self.todo_items()
+    }
+
+    fn latest_message_at_or_before(
+        &self,
+        _group_id: &str,
+        topic_id: &str,
+        at: Option<crate::data::Millis>,
+    ) -> Option<crate::data::Millis> {
+        let a = self.account()?;
+        let real = self.resolve_topic(topic_id);
+        if pending_cid(&real).is_some() {
+            return None;
+        }
+        a.client
+            .store()
+            .latest_message_at_or_before(&real, at)
+            .ok()
+            .flatten()
     }
 
     fn messages(&self, group_id: &str, topic_id: &str, limit: usize) -> MessageWindow {
@@ -1437,7 +1593,7 @@ impl ChatProvider for CoreProvider {
         };
         let me = a.me.id.as_str();
         let real = self.resolve_topic(topic_id);
-        let (extra, loading, deferred) = {
+        let (generation, extra, loading, deferred) = {
             let s = self.state();
             let deferred: Vec<_> = s
                 .deferred
@@ -1446,11 +1602,17 @@ impl ChatProvider for CoreProvider {
                 .map(|(_, cid, req)| (cid.clone(), req.clone()))
                 .collect();
             (
+                s.generation,
                 s.extra.get(&real).copied().unwrap_or(0),
                 s.loading_older.contains(&real),
                 deferred,
             )
         };
+        let pending_key = (
+            generation,
+            a.client.store().revision(),
+            self.shared.files.jobs_stamp(),
+        );
         let mut window = MessageWindow {
             loading_older: loading,
             ..Default::default()
@@ -1460,12 +1622,23 @@ impl ChatProvider for CoreProvider {
             if self.job_topic_of(cid, me).is_some() {
                 // Its files still upload: the message comes from the job below.
             } else if let Some(item) = a.client.store().outbox_get(cid).ok().flatten() {
+                self.shared.refs.remember_pending(
+                    pending_key,
+                    topic_id,
+                    std::slice::from_ref(&item),
+                );
                 window
                     .messages
                     .extend(convert::outbox_message(&item, topic_id, me));
             }
             // Follow-ups queued behind the first message.
-            for item in a.client.pending_followups(cid).unwrap_or_default() {
+            let followups = a.client.pending_followups(cid).unwrap_or_default();
+            if !followups.is_empty() {
+                self.shared
+                    .refs
+                    .remember_pending(pending_key, topic_id, &followups);
+            }
+            for item in followups {
                 window
                     .messages
                     .extend(convert::outbox_message(&item, topic_id, me));
@@ -1477,6 +1650,11 @@ impl ChatProvider for CoreProvider {
             // the two reads (in both when the ack lands between them; `known` drops the copy).
             // The other order can miss it in both, and the message is gone for one render.
             let pending = a.client.pending_sends(&real).unwrap_or_default();
+            if !pending.is_empty() {
+                self.shared
+                    .refs
+                    .remember_pending(pending_key, topic_id, &pending);
+            }
             let mut msgs = a.client.messages(&real, None, n + 1).unwrap_or_default();
             self.shared.cards.remember(&msgs);
             self.shared.cards_v2.remember(&msgs);
@@ -1714,15 +1892,39 @@ impl ChatProvider for CoreProvider {
     ) -> Option<crate::data::QuotedMessage> {
         let a = self.account()?;
         let store = a.client.store();
-        if let Some(q) = store.message(quoted_id).ok().flatten() {
-            return Some(convert::quoted(&q));
+        let key = (self.state().generation, store.revision());
+        let lookup = (quoting_id.to_string(), quoted_id.to_string());
+        {
+            let guard = lock(&self.shared.core_cache.quoted_by_id);
+            if guard.0 == key
+                && let Some(cached) = guard.1.get(&lookup)
+            {
+                return cached.clone();
+            }
         }
-        let reply = store.message(quoting_id).ok().flatten()?.reply_to?;
-        (reply.message_id == quoted_id).then_some(crate::data::QuotedMessage {
-            author_id: reply.author_id,
-            body: reply.excerpt,
-            deleted: false,
-        })
+        let out = if let Some(q) = store.message(quoted_id).ok().flatten() {
+            Some(convert::quoted(&q))
+        } else {
+            store
+                .message(quoting_id)
+                .ok()
+                .flatten()
+                .and_then(|m| m.reply_to)
+                .and_then(|reply| {
+                    (reply.message_id == quoted_id).then_some(crate::data::QuotedMessage {
+                        author_id: reply.author_id,
+                        body: reply.excerpt,
+                        deleted: false,
+                    })
+                })
+        };
+        let mut guard = lock(&self.shared.core_cache.quoted_by_id);
+        if guard.0 != key || guard.1.len() >= 1024 {
+            guard.0 = key;
+            guard.1.clear();
+        }
+        guard.1.insert(lookup, out.clone());
+        out
     }
 
     fn rename_topic(&self, _group_id: &str, topic_id: &str, title: String) {
@@ -1857,6 +2059,7 @@ impl ChatProvider for CoreProvider {
             request.body.clone(),
             request.mentions.clone(),
             request.quote_of.clone(),
+            None,
         );
         job.unwrap_or_else(|| self.send(request))
     }
@@ -1875,6 +2078,7 @@ impl ChatProvider for CoreProvider {
             request.body.clone(),
             request.mentions.clone(),
             request.quote_of.clone(),
+            None,
         );
         job.unwrap_or_else(|| self.start_topic(request))
     }
@@ -2023,6 +2227,118 @@ impl ChatProvider for CoreProvider {
 
     fn runs(&self, group_id: &str, topic_id: &str) -> Vec<crate::data::BotRunSummary> {
         self.runs_inner(group_id, topic_id)
+    }
+
+    fn all_newest_run_statuses(
+        &self,
+    ) -> HashMap<(GroupId, crate::data::TopicId), HashMap<MemberId, crate::data::RunStatus>> {
+        let Some(a) = self.account() else {
+            return HashMap::new();
+        };
+        let Ok(rows) = a.client.store().all_runs_status() else {
+            return HashMap::new();
+        };
+        if rows.is_empty() {
+            return HashMap::new();
+        }
+        let open_topics: HashSet<(String, String)> = self
+            .groups()
+            .into_iter()
+            .flat_map(|g| {
+                self.topics(&g.id)
+                    .into_iter()
+                    .filter(|t| t.status != TopicStatus::Done)
+                    .map(move |t| (g.id.clone(), t.id))
+            })
+            .collect();
+        let mut out: HashMap<
+            (GroupId, crate::data::TopicId),
+            HashMap<MemberId, crate::data::RunStatus>,
+        > = HashMap::new();
+        for (gid, tid, bot_id, status) in rows {
+            if !open_topics.contains(&(gid.clone(), tid.clone())) {
+                continue;
+            }
+            out.entry((gid, tid))
+                .or_default()
+                .entry(bot_id)
+                .or_insert_with(|| process::run_status(status));
+        }
+        out
+    }
+
+    fn topic_bot_signals(
+        &self,
+        _group_id: &str,
+        topic_id: &str,
+        streaming_tail: usize,
+        ask_tail: usize,
+    ) -> (HashSet<MemberId>, HashSet<MemberId>) {
+        let limit = streaming_tail.max(ask_tail);
+        if limit == 0 {
+            return Default::default();
+        }
+        let Some(a) = self.account() else {
+            return Default::default();
+        };
+        let real = self.resolve_topic(topic_id);
+        if pending_cid(&real).is_some() {
+            return Default::default();
+        }
+        let store_key = (self.state().generation, a.client.store().revision());
+        let lookup = (real.clone(), streaming_tail, ask_tail);
+        {
+            let guard = lock(&self.shared.core_cache.bot_signals);
+            if guard.0 == store_key
+                && let Some(cached) = guard.1.get(&lookup)
+            {
+                return cached.clone();
+            }
+        }
+        let Ok(rows) = a.client.store().tail_status_rows(&real, limit) else {
+            return Default::default();
+        };
+        let mut streaming = HashSet::new();
+        let mut asks = HashSet::new();
+        for (ix, row) in rows.into_iter().enumerate() {
+            if ix < streaming_tail && !row.deleted && row.streaming {
+                streaming.insert(row.author_id.clone());
+            }
+            if ix < ask_tail && !row.deleted {
+                // Parse `row.card_raw` directly when SQLite reports `"card":`, refreshing
+                // `CardCache` so in-place card edits in background topics are never stale.
+                let maybe_card = if let Some(raw) = row.card_raw.as_deref() {
+                    if let Ok(msg) = serde_json::from_str::<chat_core::proto::Message>(raw) {
+                        self.shared.cards.remember(std::slice::from_ref(&msg));
+                        self.shared.cards.card(&a.client, &row.id)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if maybe_card.is_some_and(|card| {
+                    crate::views::cards::waits_for_viewer(&card)
+                        && card.actions.as_ref().is_some_and(|acts| !acts.is_empty())
+                        && !self
+                            .shared
+                            .cards
+                            .presses(&a.client, &row.id)
+                            .iter()
+                            .any(|p| p.actor_id != row.author_id)
+                }) {
+                    asks.insert(row.author_id);
+                }
+            }
+        }
+        let out = (streaming, asks);
+        let mut guard = lock(&self.shared.core_cache.bot_signals);
+        if guard.0 != store_key || guard.1.len() >= 1024 {
+            guard.0 = store_key;
+            guard.1.clear();
+        }
+        guard.1.insert(lookup, out.clone());
+        out
     }
 
     fn run_process(&self, run_id: &str) -> crate::data::RunProcess {
@@ -2975,8 +3291,15 @@ impl ChatProvider for CoreProvider {
         let Some(a) = self.account() else {
             return Default::default();
         };
+        let key = (self.state().generation, a.client.store().revision());
+        if let Some((k, set)) = lock(&self.shared.core_cache.side_chats).as_ref()
+            && *k == key
+        {
+            return (**set).clone();
+        }
         // Side chats live in my DMs only.
-        a.client
+        let set: HashSet<(GroupId, crate::data::TopicId)> = a
+            .client
             .groups()
             .unwrap_or_default()
             .iter()
@@ -2985,7 +3308,9 @@ impl ChatProvider for CoreProvider {
             .flat_map(|g| a.client.topics(&g.id, TOPIC_LIMIT).unwrap_or_default())
             .filter(|row| row.topic.context_of.is_some())
             .map(|row| (row.topic.group_id.clone(), row.topic.id.clone()))
-            .collect()
+            .collect();
+        *lock(&self.shared.core_cache.side_chats) = Some((key, Arc::new(set.clone())));
+        set
     }
 
     // --- end dfix-motion track ---

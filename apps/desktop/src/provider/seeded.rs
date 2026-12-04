@@ -502,6 +502,310 @@ mod tests {
         p.sign_out_local_for_selftest();
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn read_caches_stay_in_sync_with_direct_store_writes() {
+        let root = std::env::temp_dir().join(format!("seeded-read-cache-{}", std::process::id()));
+        let now = chrono::Utc::now().timestamp_millis() as u64;
+        let p = seeded(&root, now);
+
+        // Prime all read-through caches.
+        let members_before = p.members();
+        let groups_before = p.groups();
+        let decisions_before = p.topic_decisions(GROUP, TOPIC);
+        let proof_before = p.message_proof(GROUP, "01SEEDDONE");
+        let artifacts_before = p.artifacts(GROUP, TOPIC);
+        let side_chats_before = p.side_chat_topics();
+        assert_eq!(members_before, p.members());
+        assert_eq!(groups_before, p.groups());
+        assert_eq!(decisions_before, p.topic_decisions(GROUP, TOPIC));
+        assert_eq!(proof_before, p.message_proof(GROUP, "01SEEDDONE"));
+        assert_eq!(artifacts_before, p.artifacts(GROUP, TOPIC));
+        assert_eq!(side_chats_before, p.side_chat_topics());
+        assert!(!proof_before.is_empty());
+        assert!(!artifacts_before.is_empty());
+
+        // Direct store write without `emit`: `Store::revision()` invalidates caches immediately.
+        let updated_me: proto::Member = from(json!({
+            "id": ME, "kind": "human", "name": "Joye Renamed", "role": "架构", "level": "owner"
+        }));
+        let a = p.account().expect("signed in");
+        a.client
+            .store()
+            .apply_directory(Some(std::slice::from_ref(&updated_me)), None, None)
+            .expect("directory");
+
+        assert_eq!(p.member(ME).unwrap().name, "Joye Renamed");
+        match p.session() {
+            crate::data::SessionState::SignedIn { me, .. } => {
+                assert_eq!(me.name, "Joye Renamed");
+                assert_eq!(me.role.as_deref(), Some("架构"));
+            }
+            other => panic!("expected signed in, got {other:?}"),
+        }
+
+        // Direct group rename event updates cached `groups()` immediately.
+        let rename = Event {
+            seq: 16,
+            group_id: GROUP.into(),
+            at: now,
+            actor_id: ME.into(),
+            data: EventData::GroupUpdated(proto::GroupUpdatedData {
+                name: "核心研发".into(),
+                purpose: Some("性能优化".into()),
+            }),
+        };
+        a.client
+            .store()
+            .apply_events(GROUP, &[rename])
+            .expect("rename");
+        assert_eq!(p.groups()[0].name, "核心研发");
+
+        // `topics()` and `topic()` caches hit and invalidate immediately on direct TopicUpdated.
+        let topics_before = p.topics(GROUP);
+        let single_before = p.topic(GROUP, TOPIC).expect("topic exists");
+        assert_eq!(topics_before, p.topics(GROUP));
+        assert_eq!(Some(single_before.clone()), p.topic(GROUP, TOPIC));
+
+        let retitled = Event {
+            seq: 17,
+            group_id: GROUP.into(),
+            at: now + 10,
+            actor_id: ME.into(),
+            data: EventData::TopicUpdated(proto::TopicUpdatedData {
+                topic_id: TOPIC.into(),
+                title: Some("重连去重与缓存一致性".into()),
+                ..Default::default()
+            }),
+        };
+        a.client
+            .store()
+            .apply_events(GROUP, &[retitled])
+            .expect("topic update");
+        assert_eq!(p.topic(GROUP, TOPIC).unwrap().title, "重连去重与缓存一致性");
+        assert!(
+            p.topics(GROUP)
+                .iter()
+                .any(|t| t.id == TOPIC && t.title == "重连去重与缓存一致性")
+        );
+
+        // `all_newest_run_statuses`, `topic_bot_signals`, and `latest_message_at_or_before`.
+        let newest_runs = p.all_newest_run_statuses();
+        let expected_run = p
+            .runs(GROUP, TOPIC)
+            .into_iter()
+            .find(|r| r.bot_id == FORGE)
+            .map(|r| r.status);
+        assert_eq!(
+            newest_runs
+                .get(&(GROUP.to_string(), TOPIC.to_string()))
+                .and_then(|m| m.get(FORGE))
+                .copied(),
+            expected_run
+        );
+        let mut v1_ask = message("01V1ASK", TOPIC, SCOUT, 18, now + 20, "请确认");
+        v1_ask.streaming = Some(true);
+        v1_ask.card = Some(from(json!({
+            "v": 1,
+            "tone": "warning",
+            "title": "请确认",
+            "blocks": [],
+            "actions": [{ "id": "ok", "label": "好" }]
+        })));
+        a.client
+            .store()
+            .apply_events(
+                GROUP,
+                &[Event {
+                    seq: 18,
+                    group_id: GROUP.into(),
+                    at: now + 20,
+                    actor_id: SCOUT.into(),
+                    data: EventData::MessageCreated(Box::new(MessageCreatedData {
+                        message: v1_ask,
+                    })),
+                }],
+            )
+            .expect("v1 ask");
+        let (streaming, asking) = p.topic_bot_signals(GROUP, TOPIC, 30, 4);
+        assert!(streaming.contains(SCOUT));
+        assert!(asking.contains(SCOUT));
+        // Second call hits the `(generation, store.revision())` cache identically.
+        assert_eq!(
+            p.topic_bot_signals(GROUP, TOPIC, 30, 4),
+            (streaming, asking)
+        );
+        // Prime `CardCache` for `01V1ASK`, then edit the v1 card in place to have no actions:
+        // `topic_bot_signals` must drop `SCOUT` from `asking` instead of trusting stale `CardCache`.
+        assert!(p.card(GROUP, "01V1ASK").is_some());
+        let resolved_card: proto::Card = from(json!({
+            "v": 1,
+            "tone": "neutral",
+            "title": "已确认",
+            "blocks": [],
+            "actions": []
+        }));
+        a.client
+            .store()
+            .apply_events(
+                GROUP,
+                &[Event {
+                    seq: 19,
+                    group_id: GROUP.into(),
+                    at: now + 30,
+                    actor_id: SCOUT.into(),
+                    data: EventData::MessageUpdated(proto::MessageUpdatedData {
+                        message_id: "01V1ASK".into(),
+                        body: "已确认".into(),
+                        edited_at: now + 30,
+                        streaming: false,
+                        card: Some(resolved_card),
+                        ..Default::default()
+                    }),
+                }],
+            )
+            .expect("resolve v1 ask");
+        let (streaming_after, asking_after) = p.topic_bot_signals(GROUP, TOPIC, 30, 4);
+        assert!(
+            !streaming_after.contains(SCOUT),
+            "streaming cleared after MessageUpdated"
+        );
+        assert!(
+            !asking_after.contains(SCOUT),
+            "in-place v1 card edit must invalidate CardCache and clear waiting ask"
+        );
+        assert_eq!(p.card(GROUP, "01V1ASK").unwrap().title, "已确认");
+
+        // `artifact(id)` and `quoted_message(...)` caches hit and invalidate on store writes.
+        let art_before = p.artifact(ARTIFACT).expect("artifact exists");
+        assert_eq!(Some(art_before.clone()), p.artifact(ARTIFACT));
+        let quote_before = p
+            .quoted_message(GROUP, TOPIC, "01SEEDM1")
+            .expect("quoted message exists");
+        assert_eq!(
+            Some(quote_before),
+            p.quoted_message(GROUP, TOPIC, "01SEEDM1")
+        );
+        a.client
+            .store()
+            .apply_events(
+                GROUP,
+                &[Event {
+                    seq: 20,
+                    group_id: GROUP.into(),
+                    at: now + 35,
+                    actor_id: ME.into(),
+                    data: EventData::MessageUpdated(proto::MessageUpdatedData {
+                        message_id: "01SEEDM1".into(),
+                        body: "断线重连以后，同一条消息会出现两次（已复现）。".into(),
+                        edited_at: now + 35,
+                        ..Default::default()
+                    }),
+                }],
+            )
+            .expect("edit quoted message");
+        assert_eq!(
+            p.quoted_message(GROUP, TOPIC, "01SEEDM1").unwrap().body,
+            "断线重连以后，同一条消息会出现两次（已复现）。"
+        );
+
+        let win = p.messages(GROUP, TOPIC, 200);
+        let expected_max = win
+            .messages
+            .iter()
+            .filter(|m| m.created_seq > 0)
+            .map(|m| m.created_at)
+            .max();
+        assert_eq!(
+            p.latest_message_at_or_before(GROUP, TOPIC, None),
+            expected_max
+        );
+
+        // Pending/outbox `message_block_refs` caches empty lookups and invalidates on outbox push.
+        let mut pending_msg = win.messages[0].clone();
+        pending_msg.id = String::new();
+        pending_msg.client_msg_id = "01PENDINGREF".into();
+        pending_msg.created_seq = 0;
+        pending_msg.send_state = crate::data::SendState::Pending;
+        assert!(p.message_block_refs(&pending_msg).is_empty());
+        assert!(p.message_block_refs(&pending_msg).is_empty());
+        let op: chat_core::store::OutboxOp = from(json!({
+            "kind": "send",
+            "group_id": GROUP,
+            "topic_id": TOPIC,
+            "title": null,
+            "body": "> ref\nhi",
+            "mentions": [],
+            "block_refs": [{
+                "messageId": "01SEEDDONE",
+                "blockId": "md:0",
+                "label": "重连去重"
+            }]
+        }));
+        a.client
+            .store()
+            .outbox_push(&chat_core::store::OutboxItem {
+                id: "01PENDINGREF".into(),
+                op,
+                attempts: 0,
+                last_error: None,
+                state: chat_core::store::OutboxState::Pending,
+                created_at: now,
+            })
+            .expect("outbox push");
+        let pending_refs = p.message_block_refs(&pending_msg);
+        assert_eq!(pending_refs.len(), 1);
+        assert_eq!(pending_refs[0].source.label, "重连去重");
+
+        // In-flight file-upload messages (`files.jobs`, before outbox enqueue) also expose `block_refs`.
+        let sample_file = root.join("upload-ref.txt");
+        std::fs::write(&sample_file, b"sample").expect("sample upload file");
+        let draft_key = crate::data::DraftKey::topic(GROUP, TOPIC);
+        p.attach_files(&draft_key, vec![crate::data::NewFile::Path(sample_file)]);
+        let mut file_ids = Vec::new();
+        for _ in 0..200 {
+            file_ids = p
+                .draft(&draft_key)
+                .files
+                .into_iter()
+                .map(|f| f.id)
+                .collect();
+            if !file_ids.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(file_ids.len(), 1);
+        let ref_input: proto::BlockRefInput = from(json!({
+            "messageId": "01SEEDDONE",
+            "blockId": "md:0",
+            "label": "附件引用"
+        }));
+        p.send_with_refs(
+            crate::data::SendRequest {
+                group_id: GROUP.into(),
+                topic_id: TOPIC.into(),
+                body: "带附件的引用回复".into(),
+                mentions: Vec::new(),
+                quote_of: None,
+            },
+            &draft_key,
+            file_ids,
+            vec![ref_input],
+        );
+        let win_with_upload = p.messages(GROUP, TOPIC, 200);
+        let upload_msg = win_with_upload
+            .messages
+            .iter()
+            .find(|m| m.body.contains("带附件的引用回复"))
+            .expect("upload job message visible in timeline");
+        let upload_refs = p.message_block_refs(upload_msg);
+        assert_eq!(upload_refs.len(), 1);
+        assert_eq!(upload_refs[0].source.label, "附件引用");
+
+        p.sign_out_local_for_selftest();
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 // desktop-data: the page aggregates on the seeded cache (成员, 首页, 群, 产出).

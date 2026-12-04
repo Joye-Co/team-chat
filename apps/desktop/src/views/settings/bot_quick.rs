@@ -51,9 +51,10 @@ pub struct BotQuick {
 /// Whether the 常用设置 entry shows for `member`: an active AI member, and I am an owner
 /// (the server lets only owners change a runner).
 pub fn can_open(services: &Services, member: &Member) -> bool {
-    shows_for(member, i_am_owner(services))
+    member.is_bot() && !member.deactivated && i_am_owner(services)
 }
 
+#[cfg(test)]
 fn shows_for(member: &Member, owner: bool) -> bool {
     owner && member.is_bot() && !member.deactivated
 }
