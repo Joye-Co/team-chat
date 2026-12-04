@@ -165,7 +165,8 @@ impl ComposerView {
             ui::native::IconSize::Small,
             window,
             cx,
-        );
+        )
+        .debug_selector(|| "composer-add".into());
         ui::native::disabled_push(b, !enabled, cx)
             .dropdown_menu(move |menu, _, _| {
                 let (a, b, s) = (view.clone(), view.clone(), view.clone());
@@ -198,6 +199,7 @@ impl ComposerView {
             window,
             cx,
         )
+        .debug_selector(|| "composer-mention".into())
         .on_click(cx.listener(|this, _, window, cx| this.insert_text("@", window, cx)));
         ui::native::disabled_push(b, !enabled, cx)
     }
@@ -224,6 +226,7 @@ impl ComposerView {
             window,
             cx,
         )
+        .debug_selector(|| "composer-send".into())
         .when(ready, |b| {
             b.on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
         });
@@ -455,13 +458,25 @@ impl ComposerView {
         // right.
         let field = div()
             .id("composer-box")
+            .debug_selector(|| "composer-box".into())
             .w_full()
             .rounded(ui::native::tokens::radius::CONTAINER)
             .bg(k.content)
             .border_1()
             .border_color(k.separator)
             .shadow(ui::native::tokens::shadow::xs())
-            .cursor_text()
+            .when(enabled, |el| el.cursor_text())
+            // The whole frame is the field: a press anywhere in it (padding,
+            // the lines above, the hint) puts the caret in the text.
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    if enabled {
+                        this.input_focus(cx).focus(window, cx);
+                        cx.notify();
+                    }
+                }),
+            )
             .p(space::S8)
             .flex()
             .flex_col()
@@ -480,6 +495,7 @@ impl ComposerView {
             })
             .child(
                 div()
+                    .debug_selector(|| "composer-editor".into())
                     .w_full()
                     .px(space::S4)
                     .text_color(k.label)
@@ -502,8 +518,18 @@ impl ComposerView {
                     .flex()
                     .items_center()
                     .gap(space::S4)
-                    .child(add)
-                    .children(mention)
+                    // The tools keep their own press: it must not reach the frame.
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(space::S4)
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .child(add)
+                            .children(mention),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -514,7 +540,13 @@ impl ComposerView {
                             .one_line()
                             .children(hint),
                     )
-                    .child(send),
+                    .child(
+                        div()
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .child(send),
+                    ),
             );
 
         let anchor = self.anchor.clone();
