@@ -1560,6 +1560,7 @@ async fn machine_ownership_requests_reach_the_server_as_written() {
                 name: Some("书房的 Mac".into()),
                 owner: None,
                 parallel_runs: None,
+                note: None,
             },
         )
         .await
@@ -1572,6 +1573,7 @@ async fn machine_ownership_requests_reach_the_server_as_written() {
             name: None,
             owner: Some(None),
             parallel_runs: None,
+            note: None,
         },
     )
     .await
@@ -1582,6 +1584,7 @@ async fn machine_ownership_requests_reach_the_server_as_written() {
             name: None,
             owner: Some(Some(MACHINE_OWNER_ME.into())),
             parallel_runs: None,
+            note: None,
         },
     )
     .await
