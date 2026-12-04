@@ -71,7 +71,9 @@ impl Fit {
             // Cancel any in-flight resize animation that has not applied its first step yet.
             self.generation.set(self.generation.get() + 1);
             self.applied.set(target);
-            self.resizing.set(false);
+            if self.resizing.replace(false) {
+                window.refresh();
+            }
             return;
         }
         if !first && (target - self.applied.get()).abs() < 1. {
@@ -743,28 +745,44 @@ mod tests {
         }
 
         cx.update(gpui_component::init);
-        let window = cx.add_window(|window, cx| {
-            let inner = cx.new(|_| Dummy);
-            gpui_base::Root::new(inner, window, cx)
-        });
+        let window = cx
+            .update(|cx| {
+                let bounds =
+                    gpui::Bounds::centered(None, gpui::size(gpui::px(560.), gpui::px(560.)), cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    |window, cx| {
+                        let inner = cx.new(|_| Dummy);
+                        cx.new(|cx| gpui_base::Root::new(inner, window, cx))
+                    },
+                )
+            })
+            .expect("open 560x560 test window");
         let handle: gpui::AnyWindowHandle = window.into();
         let vcx = &mut VisualTestContext::from_window(handle, cx);
         let fit = super::Fit::default();
         vcx.update(|window, cx| {
-            let now = window.viewport_size().height;
-            let now_px = f32::from(now)
-                .clamp(f32::from(super::MIN_HEIGHT), f32::from(super::MAX_HEIGHT))
-                .round();
+            let now_px = f32::from(window.viewport_size().height).round();
+            assert!(
+                now_px >= f32::from(super::MIN_HEIGHT) && now_px <= f32::from(super::MAX_HEIGHT),
+                "test viewport height {now_px} must be within MIN..=MAX"
+            );
             fit.fitted.set(true);
             fit.applied.set(320.);
             fit.generation.set(2);
+            fit.resizing.set(true);
             // Pane re-measures back to the current viewport height before the first animated step.
             fit.measured(gpui::px(now_px), handle, window, cx);
-            assert!(
-                fit.generation.get() > 2,
+            assert_eq!(
+                fit.generation.get(),
+                3,
                 "must bump generation to cancel in-flight resize"
             );
             assert_eq!(fit.applied.get(), now_px);
+            assert!(fit.settled(), "cancelling resize clears resizing state");
         });
     }
 }

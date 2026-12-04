@@ -574,6 +574,39 @@ fn code_folds_of(diagrams: Option<&DiagramContext>) -> CodeFolds {
     }
 }
 
+fn extensions_parser_revision(
+    has_mentions: bool,
+    inline: bool,
+    diagram_plugin: Option<&DiagramPlugin>,
+    table_plugin: Option<&crate::views::refs::markdown::TablePlugin>,
+) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    has_mentions.hash(&mut h);
+    inline.hash(&mut h);
+    if let Some(d) = diagram_plugin {
+        1u8.hash(&mut h);
+        d.allowed.hash(&mut h);
+        d.home.hash(&mut h);
+        d.block_offset.hash(&mut h);
+    }
+    if let Some(tp) = table_plugin {
+        2u8.hash(&mut h);
+        tp.body.message_id.hash(&mut h);
+        tp.body.block_offset.hash(&mut h);
+        tp.body.author.hash(&mut h);
+        tp.body.group_id.hash(&mut h);
+        tp.body.topic_id.hash(&mut h);
+        for (ix, (k, r)) in tp.blocks.iter().enumerate() {
+            if *k == MdBlock::Table {
+                ix.hash(&mut h);
+                r.start.hash(&mut h);
+                r.end.hash(&mut h);
+            }
+        }
+    }
+    h.finish().max(1)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_message_body(
     text: SharedString,
@@ -640,30 +673,19 @@ fn build_message_body(
     // --- end inc-refs ---
     let mut extensions = base_extensions(prepared.has_mentions, inline);
     if diagram_plugin.is_some() || table_plugin.is_some() {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        prepared.has_mentions.hash(&mut h);
-        inline.hash(&mut h);
-        if let Some(d) = &diagram_plugin {
-            1u8.hash(&mut h);
-            d.allowed.hash(&mut h);
-            d.home.hash(&mut h);
-            d.block_offset.hash(&mut h);
-        }
-        if let Some(tp) = &table_plugin {
-            2u8.hash(&mut h);
-            tp.body.message_id.hash(&mut h);
-            tp.body.block_offset.hash(&mut h);
-            tp.body.author.hash(&mut h);
-            tp.body.group_id.hash(&mut h);
-            tp.body.topic_id.hash(&mut h);
-        }
+        let rev = extensions_parser_revision(
+            prepared.has_mentions,
+            inline,
+            diagram_plugin.as_ref(),
+            table_plugin.as_ref(),
+        );
         if let Some(d) = diagram_plugin {
             extensions = extensions.plugin(d);
         }
         if let Some(tp) = table_plugin {
             extensions = extensions.plugin(tp);
         }
-        extensions = extensions.parser_revision(h.finish().max(1));
+        extensions = extensions.parser_revision(rev);
     }
     let view = make_view(&source)
         .text_size(crate::theme::type_scale::MESSAGE.0)
@@ -1455,6 +1477,40 @@ mod tests {
         assert!(p.blocks().iter().any(|(k, _)| *k == super::MdBlock::Code));
         let plain = super::prepare_body("普通消息，没有代码块".into(), &[], false, false);
         assert!(!plain.has_code_hint);
+    }
+
+    #[test]
+    fn table_plugin_parser_revision_changes_when_table_offsets_shift() {
+        use crate::views::refs::markdown::{RefsBody, TablePlugin};
+
+        let body = RefsBody {
+            group_id: "g1".into(),
+            topic_id: "t1".into(),
+            message_id: "m1".into(),
+            author: "小码".into(),
+            block_offset: 0,
+        };
+        let table = "| A | B |\n| - | - |\n| 1 | 2 |\n";
+        let short_prefix = format!("简短前缀\n\n{table}");
+        let long_prefix = format!("展开后的长代码块或 ⌘F 高亮前缀，让表格字节偏移后移\n\n{table}");
+        let tp_short = TablePlugin::new(body.clone(), &short_prefix);
+        let tp_same = TablePlugin::new(body.clone(), &short_prefix);
+        let tp_shifted = TablePlugin::new(body.clone(), &long_prefix);
+
+        let rev_short = super::extensions_parser_revision(false, false, None, Some(&tp_short));
+        let rev_same = super::extensions_parser_revision(false, false, None, Some(&tp_same));
+        let rev_shifted = super::extensions_parser_revision(false, false, None, Some(&tp_shifted));
+        assert_eq!(rev_short, rev_same);
+        assert_ne!(
+            rev_short, rev_shifted,
+            "shifting byte offsets above a Markdown table must bump parser_revision"
+        );
+
+        let mut renamed = body;
+        renamed.author = "新名字".into();
+        let tp_renamed = TablePlugin::new(renamed, &short_prefix);
+        let rev_renamed = super::extensions_parser_revision(false, false, None, Some(&tp_renamed));
+        assert_ne!(rev_short, rev_renamed);
     }
 }
 
