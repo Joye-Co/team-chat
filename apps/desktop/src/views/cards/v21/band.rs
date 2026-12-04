@@ -229,10 +229,9 @@ pub(crate) fn names(ctx: &Ctx) -> (usize, String) {
                 .iter()
                 .flat_map(|f| match f.as_str() {
                     crate::data::cards_v2::ASK_FROM_REQUESTER => ctx
-                        .env
-                        .provider
-                        .topic(&ctx.msg.group_id, &ctx.msg.topic_id)
-                        .map(|t| vec![t.created_by])
+                        .topic
+                        .as_ref()
+                        .map(|t| vec![t.created_by.clone()])
                         .unwrap_or_default(),
                     crate::data::cards_v2::ASK_FROM_OWNERS => ctx
                         .env

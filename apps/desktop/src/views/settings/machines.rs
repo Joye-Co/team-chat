@@ -64,6 +64,8 @@ pub struct MachinesPage {
     me: Option<String>,
     /// One person uses the server: no groups (design-roles 3.9).
     solo: bool,
+    /// Cached roster so machine rows do not re-query the provider on every scroll frame.
+    members: Vec<crate::data::Member>,
     /// The last change from a row's "⋯" that failed.
     action: Status,
     /// 不再用这台电脑 in progress or failed (its failure offers 重试).
@@ -101,10 +103,16 @@ impl MachinesPage {
                 }) {
                     let owner = i_am_owner(&this.services);
                     let (me, alone) = (my_id(&this.services), solo(&this.services));
-                    if owner != this.owner || me != this.me || alone != this.solo {
+                    let members = this.services.provider.members();
+                    if owner != this.owner
+                        || me != this.me
+                        || alone != this.solo
+                        || members != this.members
+                    {
                         this.owner = owner;
                         this.me = me;
                         this.solo = alone;
+                        this.members = members;
                         cx.notify();
                     }
                 }
@@ -114,6 +122,7 @@ impl MachinesPage {
             owner: i_am_owner(&services),
             me: my_id(&services),
             solo: solo(&services),
+            members: services.provider.members(),
             action: Status::Idle,
             stopping: Status::Idle,
             _owner: owner_sub,
@@ -351,7 +360,7 @@ impl MachinesPage {
                 let owner = m
                     .owner_id
                     .as_deref()
-                    .and_then(|id| self.services.provider.member(id))
+                    .and_then(|id| self.members.iter().find(|x| x.id == id))
                     .map(|o| crate::ui::avatar::name_beside_avatar(&o.name).to_string())
                     .unwrap_or_default();
                 // Cut down for me: whose it is, nothing about its work.
@@ -360,11 +369,10 @@ impl MachinesPage {
             // A member sees a team computer's name and whether it is online, nothing more.
             Ownership::Team if !self.owner => (Vec::new(), false),
             Ownership::Mine => {
-                let members = self.services.provider.members();
                 // What it does for me comes right after its state: the end
                 // of the line is what gets cut.
                 let mut facts = vec![machine_state(m, now)];
-                facts.extend(actions::my_bots_summary(m, &members));
+                facts.extend(actions::my_bots_summary(m, &self.members));
                 facts.extend(machine_spec(m));
                 (facts, true)
             }

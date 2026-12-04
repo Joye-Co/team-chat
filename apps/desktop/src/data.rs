@@ -1733,6 +1733,21 @@ pub trait ChatProvider: Send + Sync + 'static {
     /// The newest `limit` messages of a topic (more if older pages were
     /// loaded), oldest first, including my pending messages.
     fn messages(&self, group_id: &str, topic_id: &str, limit: usize) -> MessageWindow;
+    /// Timestamp (`created_at`) of the newest server-acked message (`created_seq > 0`)
+    /// in `topic_id` at or before `at` (`None` = any timestamp).
+    fn latest_message_at_or_before(
+        &self,
+        group_id: &str,
+        topic_id: &str,
+        at: Option<Millis>,
+    ) -> Option<Millis> {
+        self.messages(group_id, topic_id, 200)
+            .messages
+            .iter()
+            .filter(|m| m.created_seq > 0 && at.is_none_or(|at| m.created_at <= at))
+            .map(|m| m.created_at)
+            .max()
+    }
     /// Starts loading the page before the oldest message in the window.
     /// Emits `Change::Messages` when it arrives.
     fn load_older(&self, group_id: &str, topic_id: &str);
@@ -2004,6 +2019,73 @@ pub trait ChatProvider: Send + Sync + 'static {
     /// The bot runs of a topic, newest first, from the cache.
     fn runs(&self, _group_id: &str, _topic_id: &str) -> Vec<BotRunSummary> {
         Vec::new()
+    }
+    /// Newest run status per bot for every non-`Done` topic across visible groups.
+    fn all_newest_run_statuses(
+        &self,
+    ) -> std::collections::HashMap<(GroupId, TopicId), std::collections::HashMap<MemberId, RunStatus>>
+    {
+        let mut out = std::collections::HashMap::new();
+        for g in self.groups() {
+            for t in self.topics(&g.id) {
+                if t.status == TopicStatus::Done {
+                    continue;
+                }
+                let mut newest = std::collections::HashMap::new();
+                for r in self.runs(&g.id, &t.id) {
+                    newest.entry(r.bot_id).or_insert(r.status);
+                }
+                if !newest.is_empty() {
+                    out.insert((g.id.clone(), t.id), newest);
+                }
+            }
+        }
+        out
+    }
+    /// Streaming authors (within `streaming_tail` newest messages) and unanswered v1
+    /// ask/draft card authors (within `ask_tail` newest messages) for `topic_id`.
+    fn topic_bot_signals(
+        &self,
+        group_id: &str,
+        topic_id: &str,
+        streaming_tail: usize,
+        ask_tail: usize,
+    ) -> (
+        std::collections::HashSet<MemberId>,
+        std::collections::HashSet<MemberId>,
+    ) {
+        let limit = streaming_tail.max(ask_tail);
+        if limit == 0 {
+            return Default::default();
+        }
+        let window = self.messages(group_id, topic_id, limit);
+        let tail_start = window.messages.len().saturating_sub(streaming_tail);
+        let streaming = window.messages[tail_start..]
+            .iter()
+            .filter(|m| m.streaming && m.deleted_at.is_none())
+            .map(|m| m.author_id.clone())
+            .collect();
+        let asks = if ask_tail == 0 {
+            Default::default()
+        } else {
+            let ask_start = window.messages.len().saturating_sub(ask_tail);
+            window.messages[ask_start..]
+                .iter()
+                .filter(|m| m.deleted_at.is_none())
+                .filter(|m| {
+                    self.card(group_id, &m.id).is_some_and(|card| {
+                        crate::views::cards::waits_for_viewer(&card)
+                            && card.actions.as_ref().is_some_and(|a| !a.is_empty())
+                            && !self
+                                .card_presses(group_id, &m.id)
+                                .iter()
+                                .any(|p| p.actor_id != m.author_id)
+                    })
+                })
+                .map(|m| m.author_id.clone())
+                .collect()
+        };
+        (streaming, asks)
     }
     /// The steps of a run loaded so far. Empty until [`ChatProvider::follow_run`].
     fn run_process(&self, _run_id: &str) -> RunProcess {

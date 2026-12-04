@@ -417,7 +417,7 @@ fn is_passed_check(b: &CardV2Block) -> bool {
 
 /// The blocks of a done card in reading order: its 产出 first, then the rest as sent; the
 /// passed checks come back apart, to fold into one line.
-fn done_order<'a>(blocks: Vec<&'a CardV2Block>) -> (Vec<&'a CardV2Block>, Vec<&'a CardV2Block>) {
+fn done_order(blocks: Vec<&CardV2Block>) -> (Vec<&CardV2Block>, Vec<&CardV2Block>) {
     let mut first = Vec::new();
     let mut rest = Vec::new();
     let mut folded = Vec::new();
@@ -623,16 +623,26 @@ pub(crate) fn block(
     let key = block_key(b, ix);
     match b {
         // Bots write Markdown here, like in a message: draw it the same way.
-        CardV2Block::Text { text, .. } => div()
-            .w_full()
-            .text_size(crate::ui::native::tokens::text::UI.0)
-            .line_height(px(22.))
-            .text_color(k.ink_2)
-            .child(
-                crate::markdown::message_body(ctx.id(format!("text-{key}")), text.clone(), &[])
-                    .w_full(),
-            )
-            .into_any_element(),
+        CardV2Block::Text { id, text, .. } => {
+            let text_id = if !id.is_empty() {
+                if ix < 1_000_000 {
+                    ctx.id(format!("text-id-{id}"))
+                } else {
+                    ctx.id(format!("text-gone-{id}-{ix}"))
+                }
+            } else {
+                ctx.id(format!("text-{ix}"))
+            };
+            div()
+                .w_full()
+                .text_size(crate::ui::native::tokens::text::UI.0)
+                .line_height(px(22.))
+                .text_color(k.ink_2)
+                .child(
+                    crate::markdown::message_body_cached(text_id, text.clone(), &[], cx).w_full(),
+                )
+                .into_any_element()
+        }
         CardV2Block::Fields { fields, .. } => fields_grid(fields, cx),
         CardV2Block::Table { columns, rows, .. } => {
             // 引用提问: cells, rows and columns (REFS §A2.2, R4).
@@ -2852,7 +2862,7 @@ fn group(
         .children(
             refs.iter()
                 .enumerate()
-                .map(|(j, b)| block(ctx, b, ix * 100 + j, window, cx)),
+                .map(|(j, b)| block(ctx, b, (ix + 1) * 100 + j, window, cx)),
         )
         .into_any_element()
 }
