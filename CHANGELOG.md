@@ -3,7 +3,7 @@
 Each release is tagged `v<version>` and has a GitHub Release with the DMG, the machine daemon
 and the Windows installer; GitHub shows each file's SHA-256. Release notes for the team are in Chinese in `docs/releases/`.
 
-## 1.5.0 (unreleased)
+## 1.5.0 (2026-12-04)
 
 Notes: [docs/releases/1.5.0.md](docs/releases/1.5.0.md). D1 migration `0022_machine_routing`
 (`machines.note`, `bot_runners.machine_ids`; new columns only). Protocol: additive
