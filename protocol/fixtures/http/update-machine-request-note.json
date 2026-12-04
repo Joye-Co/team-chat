@@ -1,0 +1,7 @@
+{
+  "kind": "UpdateMachineRequest",
+  "valid": true,
+  "value": {
+    "note": "Dedicated CI host"
+  }
+}

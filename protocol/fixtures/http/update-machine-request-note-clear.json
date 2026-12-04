@@ -1,0 +1,8 @@
+{
+  "kind": "UpdateMachineRequest",
+  "valid": true,
+  "description": "null clears the note",
+  "value": {
+    "note": null
+  }
+}
