@@ -72,6 +72,11 @@ impl Pages {
         }
     }
 
+    /// The lazily created 产出 list page, if visited.
+    pub fn artifact(&self) -> Option<&Entity<ArtifactPage>> {
+        self.artifact.as_ref()
+    }
+
     /// The title bar spec and the body of `page` (lazily constructed on first visit).
     pub fn parts(&mut self, page: Page, cx: &mut App) -> (TitleBarSpec, AnyView) {
         self.ensure(page, cx);

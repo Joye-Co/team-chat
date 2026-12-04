@@ -234,7 +234,7 @@ impl ChatProvider for Shaped {
     fn rename_group(&self, group_id: &str, name: String) -> AdminReply<()> {
         self.inner.rename_group(group_id, name)
     }
-    fn leave_group(&self, group_id: &str) {
+    fn leave_group(&self, group_id: &str) -> crate::data::AdminReply<()> {
         self.inner.leave_group(group_id)
     }
     fn group_muted(&self, group_id: &str) -> bool {
@@ -634,7 +634,7 @@ impl ChatProvider for Shaped {
         &self,
         artifact_id: &str,
         version: u32,
-    ) -> futures::channel::oneshot::Receiver<Option<(serde_json::Value, u64)>> {
+    ) -> futures::channel::oneshot::Receiver<crate::data::page_host::PageData> {
         self.inner.fetch_page_data(artifact_id, version)
     }
     fn page_signals(&self) -> Option<UnboundedReceiver<page_host::PageSignal>> {
