@@ -566,7 +566,7 @@ impl CoreProvider {
         let a = self.account()?;
         let real = self.resolve_topic(topic_id);
         let rev = a.client.store().revision();
-        let generation = self.topic_v2_generation();
+        let generation = a.generation;
         if let Some((r, link)) = lock(&self.shared.topic_v2.inner)
             .for_generation(generation)
             .pr_links
@@ -593,11 +593,10 @@ impl CoreProvider {
 
     pub(super) fn cached_message_proof(
         &self,
+        generation: u64,
+        rev: u64,
         message_id: &str,
     ) -> Option<Vec<crate::data::v2::Proof>> {
-        let a = self.account()?;
-        let rev = a.client.store().revision();
-        let generation = self.topic_v2_generation();
         lock(&self.shared.topic_v2.inner)
             .for_generation(generation)
             .proofs
@@ -608,14 +607,11 @@ impl CoreProvider {
 
     pub(super) fn remember_message_proof(
         &self,
+        generation: u64,
+        rev: u64,
         message_id: &str,
         proof: Vec<crate::data::v2::Proof>,
     ) {
-        let Some(a) = self.account() else {
-            return;
-        };
-        let rev = a.client.store().revision();
-        let generation = self.topic_v2_generation();
         lock(&self.shared.topic_v2.inner)
             .for_generation(generation)
             .proofs
@@ -624,12 +620,11 @@ impl CoreProvider {
 
     pub(super) fn cached_topic_artifacts(
         &self,
+        generation: u64,
+        rev: u64,
         real_topic_id: &str,
         topic_id: &str,
     ) -> Option<Vec<crate::data::ArtifactSummary>> {
-        let a = self.account()?;
-        let rev = a.client.store().revision();
-        let generation = self.topic_v2_generation();
         let list = lock(&self.shared.topic_v2.inner)
             .for_generation(generation)
             .topic_artifacts
@@ -647,14 +642,11 @@ impl CoreProvider {
 
     pub(super) fn remember_topic_artifacts(
         &self,
+        generation: u64,
+        rev: u64,
         real_topic_id: &str,
         list: &[crate::data::ArtifactSummary],
     ) {
-        let Some(a) = self.account() else {
-            return;
-        };
-        let rev = a.client.store().revision();
-        let generation = self.topic_v2_generation();
         let mut canonical = list.to_vec();
         for item in &mut canonical {
             item.topic_id = real_topic_id.to_string();
@@ -747,7 +739,7 @@ impl CoreProvider {
         let a = self.account()?;
         let rev = a.client.store().revision();
         let real = self.resolve_topic(topic_id);
-        let generation = self.topic_v2_generation();
+        let generation = a.generation;
         if let Some((r, card)) = lock(&self.shared.topic_v2.inner)
             .for_generation(generation)
             .reviews
@@ -949,7 +941,7 @@ impl CoreProvider {
         let Some(a) = self.account() else {
             return Vec::new();
         };
-        let generation = self.topic_v2_generation();
+        let generation = a.generation;
         if let Some((at, list)) = lock(&self.shared.topic_v2.inner)
             .for_generation(generation)
             .cited
@@ -1035,7 +1027,7 @@ impl CoreProvider {
         fetch: bool,
     ) -> Option<ArtifactPreview> {
         let a = self.account()?;
-        let generation = self.topic_v2_generation();
+        let generation = a.generation;
         let key = (artifact_id.to_string(), version);
         if let Some(p) = lock(&self.shared.topic_v2.inner)
             .for_generation(generation)
@@ -1074,7 +1066,7 @@ impl CoreProvider {
 
     fn fetch_version(&self, artifact_id: &str, version: u32) {
         let Some(a) = self.account() else { return };
-        let generation = self.topic_v2_generation();
+        let generation = a.generation;
         if !lock(&self.shared.topic_v2.inner)
             .for_generation(generation)
             .fetching

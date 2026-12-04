@@ -41,10 +41,10 @@ pub struct CardCache {
 
 #[derive(Default)]
 struct Inner {
-    /// Message id -> its card (`None`: not a card message).
-    cards: HashMap<String, Option<Arc<Card>>>,
-    /// Message id -> topic id, so edits in a topic invalidate cached v1 cards.
-    topics: HashMap<String, String>,
+    /// Message id -> (topic id, card (`None`: not a card message)).
+    /// Keeping `topic_id` inline guarantees `forget_topic` never loses track of
+    /// cached cards across `bound()` evictions.
+    cards: HashMap<String, (Option<String>, Option<Arc<Card>>)>,
     /// Topic id -> last store revision already invalidated via `forget_topic`.
     forgotten_rev: HashMap<String, u64>,
     /// Message id -> action id -> label, from every card version seen.
@@ -74,7 +74,12 @@ fn bound<K, V>(map: &mut HashMap<K, V>) {
 }
 
 impl Inner {
-    fn put_card(&mut self, message_id: &str, card: Option<&Card>) -> Option<Arc<Card>> {
+    fn put_card(
+        &mut self,
+        message_id: &str,
+        topic_id: Option<&str>,
+        card: Option<&Card>,
+    ) -> Option<Arc<Card>> {
         let card = card.map(|c| {
             if let Some(actions) = &c.actions {
                 let labels = self.labels.entry(message_id.to_string()).or_default();
@@ -83,13 +88,16 @@ impl Inner {
                 }
             }
             match self.cards.get(message_id) {
-                Some(Some(old)) if **old == *c => old.clone(),
+                Some((_, Some(old))) if **old == *c => old.clone(),
                 _ => Arc::new(c.clone()),
             }
         });
         bound(&mut self.cards);
         bound(&mut self.labels);
-        self.cards.insert(message_id.to_string(), card.clone());
+        self.cards.insert(
+            message_id.to_string(),
+            (topic_id.map(str::to_string), card.clone()),
+        );
         card
     }
 }
@@ -125,9 +133,7 @@ impl CardCache {
     pub fn remember(&self, messages: &[proto::Message]) {
         let mut inner = self.lock();
         for m in messages.iter().filter(|m| !m.id.is_empty()) {
-            bound(&mut inner.topics);
-            inner.topics.insert(m.id.clone(), m.topic_id.clone());
-            inner.put_card(&m.id, card_of(m));
+            inner.put_card(&m.id, Some(&m.topic_id), card_of(m));
         }
     }
 
@@ -144,32 +150,22 @@ impl CardCache {
         } else {
             inner.forgotten_rev.remove(topic_id);
         }
-        let mut drop_ids = Vec::new();
-        inner.topics.retain(|mid, tid| {
-            let keep = tid != topic_id;
-            if !keep {
-                drop_ids.push(mid.clone());
-            }
-            keep
-        });
-        for mid in drop_ids {
-            inner.cards.remove(&mid);
-        }
+        inner
+            .cards
+            .retain(|_, (tid, _)| tid.as_deref() != Some(topic_id));
     }
 
     pub fn card(&self, client: &Client, message_id: &str) -> Option<Arc<Card>> {
-        if let Some(card) = self.lock().cards.get(message_id) {
+        if let Some((_, card)) = self.lock().cards.get(message_id) {
             return card.clone();
         }
         let message = client.store().message(message_id).ok().flatten();
         let mut inner = self.lock();
-        if let Some(m) = &message {
-            bound(&mut inner.topics);
-            inner
-                .topics
-                .insert(message_id.to_string(), m.topic_id.clone());
-        }
-        inner.put_card(message_id, message.as_ref().and_then(card_of))
+        inner.put_card(
+            message_id,
+            message.as_ref().map(|m| m.topic_id.as_str()),
+            message.as_ref().and_then(card_of),
+        )
     }
 
     pub fn presses(&self, client: &Client, message_id: &str) -> Vec<CardPress> {
@@ -412,14 +408,37 @@ mod tests {
             "actions": [{ "id": "ok", "label": "好" }]
         }))
         .unwrap();
-        let a = inner.put_card("m", Some(&card)).unwrap();
-        let b = inner.put_card("m", Some(&card)).unwrap();
+        let a = inner.put_card("m", Some("t1"), Some(&card)).unwrap();
+        let b = inner.put_card("m", Some("t1"), Some(&card)).unwrap();
         assert!(Arc::ptr_eq(&a, &b));
         let mut edited = card.clone();
         edited.actions = None;
-        let c = inner.put_card("m", Some(&edited)).unwrap();
+        let c = inner.put_card("m", Some("t1"), Some(&edited)).unwrap();
         assert!(!Arc::ptr_eq(&a, &c));
         assert_eq!(inner.labels["m"]["ok"], "好");
-        assert!(inner.put_card("m", None).is_none());
+        assert!(inner.put_card("m", Some("t1"), None).is_none());
+    }
+
+    #[test]
+    fn forget_topic_drops_cards_after_missing_message_eviction() {
+        let cache = CardCache::default();
+        let card: Card = serde_json::from_value(serde_json::json!({
+            "v": 1, "title": "t", "blocks": [],
+            "actions": [{ "id": "ok", "label": "好" }]
+        }))
+        .unwrap();
+        {
+            let mut inner = cache.lock();
+            for i in 0..MAX_ENTRIES {
+                inner.put_card(&format!("missing-{i}"), None, None);
+            }
+            // Triggers `bound(&mut inner.cards)` and inserts a topic-owned card.
+            inner.put_card("m-live", Some("t-live"), Some(&card));
+        }
+        cache.forget_topic("t-live", Some(1));
+        assert!(
+            !cache.lock().cards.contains_key("m-live"),
+            "topic card must still be evicted by forget_topic after bound() clears"
+        );
     }
 }

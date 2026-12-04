@@ -98,7 +98,10 @@ impl SideChat {
                     if changes.any(|c| {
                         matches!(
                             c,
-                            Change::Messages { .. } | Change::Topics { .. } | Change::Connection
+                            Change::Messages { .. }
+                                | Change::Topics { .. }
+                                | Change::Connection
+                                | Change::Session
                         )
                     }) {
                         this.messages_gen = this.messages_gen.wrapping_add(1);

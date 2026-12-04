@@ -803,7 +803,63 @@ mod tests {
         assert_eq!(upload_refs.len(), 1);
         assert_eq!(upload_refs[0].source.label, "附件引用");
 
+        // `topic_bot_signals` reads `card_actions` directly from SQLite at the current store
+        // revision so an async `CardCache::presses` invalidation lag never leaves a bot stuck
+        // in `NeedsInput`.
+        let ask_card: proto::Card = from(json!({
+            "v": 1,
+            "tone": "warning",
+            "title": "需要确认",
+            "blocks": [],
+            "actions": [{ "id": "approve", "label": "确认" }]
+        }));
+        let mut ask_msg = message("01SEEDV1ASK", TOPIC, FORGE, 21, now + 1000, "请确认");
+        ask_msg.card = Some(ask_card);
+        a.client
+            .store()
+            .apply_events(
+                GROUP,
+                &[Event {
+                    seq: 21,
+                    group_id: GROUP.into(),
+                    at: now + 1000,
+                    actor_id: FORGE.into(),
+                    data: EventData::MessageCreated(Box::new(MessageCreatedData {
+                        message: ask_msg,
+                    })),
+                }],
+            )
+            .expect("v1 ask card event");
+        // Prime `CardCache::presses` with an empty presses list BEFORE `CardActioned`.
+        assert!(p.card_presses(GROUP, "01SEEDV1ASK").is_empty());
+        let (_, asks_before) = p.topic_bot_signals(GROUP, TOPIC, 10, 10);
+        assert!(asks_before.contains(FORGE));
+        // Apply `CardActioned` directly to SQLite without calling `cards.on_actioned()`.
+        a.client
+            .store()
+            .apply_events(
+                GROUP,
+                &[Event {
+                    seq: 22,
+                    group_id: GROUP.into(),
+                    at: now + 2000,
+                    actor_id: ME.into(),
+                    data: EventData::CardActioned(proto::CardActionedData {
+                        message_id: "01SEEDV1ASK".into(),
+                        action_id: "approve".into(),
+                        value: None,
+                    }),
+                }],
+            )
+            .expect("card actioned event");
+        let (_, asks_after) = p.topic_bot_signals(GROUP, TOPIC, 10, 10);
+        assert!(
+            !asks_after.contains(FORGE),
+            "topic_bot_signals must clear NeedsInput even before CardCache::on_actioned runs"
+        );
+
         p.sign_out_local_for_selftest();
+        assert!(p.groups().is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

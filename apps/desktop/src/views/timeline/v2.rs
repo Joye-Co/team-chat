@@ -310,6 +310,7 @@ impl TimelineView {
         if self.v2
             && !message.streaming
             && let Some(meta) = self.row_meta_cache.get(model::key(message))
+            && meta.v2_stamp == self.v2_stamp
             && meta.created_at == message.created_at
             && meta.edited_at == message.edited_at
             && meta.deleted_at == message.deleted_at
@@ -1100,6 +1101,127 @@ mod tests {
             assert!(
                 matches!(t.row_meta[ix].v2_special, Some(Special::Routed(_))),
                 "live edit updated row_meta.v2_special: {:?}",
+                t.row_meta[ix].v2_special
+            );
+            assert_eq!(t.v2_special(&t.messages[ix]), t.row_meta[ix].v2_special);
+        });
+
+        // A bot result message posted while its run is still Running starts with `v2_special = None`,
+        // then promotes to `Some(Special::Done { .. })` when `RunEnded` lands without editing the body.
+        let result_at = now + 130_000;
+        let run_id = "run-promote-done";
+        let result_msg_id = "01SEEDRUNRES";
+        let mut result_msg = chat_core::proto::Message {
+            id: result_msg_id.into(),
+            client_msg_id: "c-run-res".into(),
+            group_id: crate::provider::seeded::GROUP.into(),
+            topic_id: crate::provider::seeded::TOPIC.into(),
+            author_id: crate::provider::seeded::FORGE.into(),
+            body: "**完成优化**\n滚动与缓存验证全部通过。".into(),
+            mentions: Vec::new(),
+            created_seq: 137,
+            created_at: result_at,
+            ..Default::default()
+        };
+        result_msg.created_at = result_at;
+        let run_running: chat_core::proto::BotRun = serde_json::from_value(serde_json::json!({
+            "id": run_id,
+            "botId": crate::provider::seeded::FORGE,
+            "groupId": crate::provider::seeded::GROUP,
+            "topicId": crate::provider::seeded::TOPIC,
+            "status": "running",
+            "createdAt": result_at,
+            "updatedAt": result_at
+        }))
+        .expect("running BotRun");
+        client
+            .store()
+            .apply_events(
+                crate::provider::seeded::GROUP,
+                &[
+                    Event {
+                        seq: 137,
+                        group_id: crate::provider::seeded::GROUP.into(),
+                        at: result_at,
+                        actor_id: crate::provider::seeded::FORGE.into(),
+                        data: EventData::MessageCreated(Box::new(
+                            chat_core::proto::MessageCreatedData {
+                                message: result_msg,
+                            },
+                        )),
+                    },
+                    Event {
+                        seq: 138,
+                        group_id: crate::provider::seeded::GROUP.into(),
+                        at: result_at,
+                        actor_id: crate::provider::seeded::FORGE.into(),
+                        data: EventData::RunUpdated(chat_core::proto::RunUpdatedData {
+                            run: run_running,
+                        }),
+                    },
+                ],
+            )
+            .expect("running result events");
+        vcx.update(|_, cx| {
+            timeline.update(cx, |t, cx| {
+                t.refresh(cx);
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        timeline.read_with(vcx, |t, _| {
+            let ix = t
+                .messages
+                .iter()
+                .position(|m| m.id == result_msg_id)
+                .expect("result message present");
+            assert!(
+                t.row_meta[ix].v2_special.is_none(),
+                "still running: {:?}",
+                t.row_meta[ix].v2_special
+            );
+        });
+        let run_done: chat_core::proto::BotRun = serde_json::from_value(serde_json::json!({
+            "id": run_id,
+            "botId": crate::provider::seeded::FORGE,
+            "groupId": crate::provider::seeded::GROUP,
+            "topicId": crate::provider::seeded::TOPIC,
+            "status": "done",
+            "resultMessageId": result_msg_id,
+            "createdAt": result_at,
+            "updatedAt": result_at + 1000,
+            "endedAt": result_at + 1000
+        }))
+        .expect("done BotRun");
+        client
+            .store()
+            .apply_events(
+                crate::provider::seeded::GROUP,
+                &[Event {
+                    seq: 139,
+                    group_id: crate::provider::seeded::GROUP.into(),
+                    at: result_at + 1000,
+                    actor_id: crate::provider::seeded::FORGE.into(),
+                    data: EventData::RunUpdated(chat_core::proto::RunUpdatedData { run: run_done }),
+                }],
+            )
+            .expect("run ended event");
+        vcx.update(|_, cx| {
+            timeline.update(cx, |t, cx| {
+                t.refresh(cx);
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        timeline.read_with(vcx, |t, _| {
+            let ix = t
+                .messages
+                .iter()
+                .position(|m| m.id == result_msg_id)
+                .expect("result message present");
+            assert!(
+                matches!(t.row_meta[ix].v2_special, Some(Special::Done { .. })),
+                "RunEnded must promote row_meta.v2_special to Done: {:?}",
                 t.row_meta[ix].v2_special
             );
             assert_eq!(t.v2_special(&t.messages[ix]), t.row_meta[ix].v2_special);

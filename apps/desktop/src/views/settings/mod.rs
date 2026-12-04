@@ -24,7 +24,7 @@ mod notifications;
 pub mod prefs;
 pub mod selftest;
 mod shortcuts;
-pub use shortcuts::apply_saved as apply_saved_shortcuts;
+pub use shortcuts::{apply_saved as apply_saved_shortcuts, bump_keymap_gen};
 pub(crate) mod widgets;
 mod window_fit;
 

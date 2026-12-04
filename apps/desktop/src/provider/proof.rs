@@ -98,12 +98,13 @@ pub fn of_card(card: &CardV2, links: &[TopicLink]) -> Vec<Proof> {
 impl CoreProvider {
     /// Proof of one result message, from its done card.
     pub(super) fn message_proof_inner(&self, message_id: &str) -> Vec<Proof> {
-        if let Some(cached) = self.cached_message_proof(message_id) {
-            return cached;
-        }
         let Some(a) = self.account() else {
             return Vec::new();
         };
+        let rev = a.client.store().revision();
+        if let Some(cached) = self.cached_message_proof(a.generation, rev, message_id) {
+            return cached;
+        }
         let out = match a.client.store().message(message_id).ok().flatten() {
             Some(m) if !m.is_deleted() => match m.card_v2 {
                 Some(card) => {
@@ -114,7 +115,7 @@ impl CoreProvider {
             },
             _ => Vec::new(),
         };
-        self.remember_message_proof(message_id, out.clone());
+        self.remember_message_proof(a.generation, rev, message_id, out.clone());
         out
     }
 

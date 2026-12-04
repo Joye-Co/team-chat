@@ -59,7 +59,13 @@ impl Fit {
             .round();
         let now = f32::from(window.viewport_size().height);
         let first = !self.fitted.get();
-        if !first && ((target - now).abs() < 1. || (target - self.applied.get()).abs() < 1.) {
+        if !first && (target - now).abs() < 1. {
+            // Cancel any in-flight resize animation that has not applied its first step yet.
+            self.generation.set(self.generation.get() + 1);
+            self.applied.set(target);
+            return;
+        }
+        if !first && (target - self.applied.get()).abs() < 1. {
             return;
         }
         self.applied.set(target);
@@ -595,7 +601,7 @@ mod tests {
     fn animated_step_loop_runs_outside_render_without_panicking_and_converges(
         cx: &mut gpui::TestAppContext,
     ) {
-        use gpui::{IntoElement, Render, VisualTestContext, div};
+        use gpui::{AppContext as _, IntoElement, Render, VisualTestContext, div};
         use std::{
             cell::{Cell, RefCell},
             rc::Rc,
@@ -613,7 +619,11 @@ mod tests {
             }
         }
 
-        let window = cx.add_window(|_, _| Dummy);
+        cx.update(|cx| gpui_component::init(cx));
+        let window = cx.add_window(|window, cx| {
+            let inner = cx.new(|_| Dummy);
+            gpui_base::Root::new(inner, window, cx)
+        });
         let handle: gpui::AnyWindowHandle = window.into();
         let generation = Rc::new(Cell::new(1u64));
         let steps: Rc<RefCell<Vec<f32>>> = Rc::default();
@@ -661,5 +671,48 @@ mod tests {
         for pair in history.windows(2) {
             assert!(pair[1] >= pair[0], "monotonic easing: {history:?}");
         }
+    }
+
+    #[gpui::test]
+    fn returning_to_current_height_cancels_inflight_resize_generation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{AppContext as _, IntoElement, Render, VisualTestContext, div};
+
+        struct Dummy;
+        impl Render for Dummy {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                div()
+            }
+        }
+
+        cx.update(|cx| gpui_component::init(cx));
+        let window = cx.add_window(|window, cx| {
+            let inner = cx.new(|_| Dummy);
+            gpui_base::Root::new(inner, window, cx)
+        });
+        let handle: gpui::AnyWindowHandle = window.into();
+        let vcx = &mut VisualTestContext::from_window(handle, cx);
+        let fit = super::Fit::default();
+        vcx.update(|window, cx| {
+            let now = window.viewport_size().height;
+            let now_px = f32::from(now)
+                .clamp(f32::from(super::MIN_HEIGHT), f32::from(super::MAX_HEIGHT))
+                .round();
+            fit.fitted.set(true);
+            fit.applied.set(320.);
+            fit.generation.set(2);
+            // Pane re-measures back to the current viewport height before the first animated step.
+            fit.measured(gpui::px(now_px), handle, window, cx);
+            assert!(
+                fit.generation.get() > 2,
+                "must bump generation to cancel in-flight resize"
+            );
+            assert_eq!(fit.applied.get(), now_px);
+        });
     }
 }

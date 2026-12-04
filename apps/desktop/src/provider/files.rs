@@ -1166,7 +1166,8 @@ impl CoreProvider {
         if convert::pending_cid(&real).is_some() {
             return Vec::new();
         }
-        if let Some(cached) = self.cached_topic_artifacts(&real, topic_id) {
+        let rev = a.client.store().revision();
+        if let Some(cached) = self.cached_topic_artifacts(a.generation, rev, &real, topic_id) {
             return cached;
         }
         let out: Vec<ArtifactSummary> = a
@@ -1176,7 +1177,7 @@ impl CoreProvider {
             .iter()
             .map(|x| artifact_summary(x, topic_id))
             .collect();
-        self.remember_topic_artifacts(&real, &out);
+        self.remember_topic_artifacts(a.generation, rev, &real, &out);
         out
     }
 
@@ -1201,7 +1202,7 @@ impl CoreProvider {
 
     pub(super) fn artifact_inner(&self, artifact_id: &str) -> Option<ArtifactDetail> {
         let a = self.account()?;
-        let key = (self.generation(), a.client.store().revision());
+        let key = (a.generation, a.client.store().revision());
         {
             let guard = lock(&self.shared.core_cache.artifact_by_id);
             if guard.0 == key

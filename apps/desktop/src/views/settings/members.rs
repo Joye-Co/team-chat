@@ -412,7 +412,11 @@ impl MembersPage {
     /// Loads 默认规则.
     /// 团队管理 shows the roster and 默认规则 as two pages.
     pub fn set_part(&mut self, part: MembersPart, cx: &mut Context<Self>) {
+        let was_rules = self.part == MembersPart::Rules;
         self.part = part;
+        if was_rules && part != MembersPart::Rules {
+            self.roster = Roster::read(&self.services);
+        }
         cx.notify();
     }
 

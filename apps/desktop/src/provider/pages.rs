@@ -249,7 +249,7 @@ impl CoreProvider {
             return Vec::new();
         };
         let rev = a.client.store().revision();
-        let generation = self.state().generation;
+        let generation = a.generation;
         let cached_local = {
             let mut map = self
                 .shared

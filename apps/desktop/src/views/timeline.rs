@@ -211,6 +211,10 @@ pub struct TimelineView {
     row_meta: Vec<RowMeta>,
     /// Reused across `refresh()` / `grow_window()` by `model::key(m)`.
     row_meta_cache: std::collections::HashMap<String, RowMeta>,
+    /// Latest `v2_stamp` computed in `rebuild_row_meta` (checked by `v2_special`).
+    v2_stamp: u64,
+    /// Bumped on non-streaming topic/message/run changes (not on `grow_window` pagination).
+    v2_change_gen: u64,
     /// Retained parsed Markdown states for rows around the viewport.
     body_states: BodyStateCache,
     /// Older messages exist (in the provider, or trimmed from the window).
@@ -392,6 +396,19 @@ impl TimelineView {
                     _ => false,
                 });
                 if full {
+                    let streaming = this.messages.iter().rev().any(|m| m.streaming);
+                    if !streaming
+                        && changes.any(|c| {
+                            matches!(
+                                c,
+                                Change::Messages { .. }
+                                    | Change::Topics { .. }
+                                    | Change::Runs { .. }
+                            )
+                        })
+                    {
+                        this.v2_change_gen = this.v2_change_gen.wrapping_add(1);
+                    }
                     this.on_changes(cx);
                     return;
                 }
@@ -463,6 +480,8 @@ impl TimelineView {
             messages: Vec::new(),
             row_meta: Vec::new(),
             row_meta_cache: Default::default(),
+            v2_stamp: 0,
+            v2_change_gen: 0,
             body_states: Default::default(),
             has_older: false,
             provider_len: 0,
@@ -667,10 +686,13 @@ impl TimelineView {
             self.list.reset(0);
             return;
         };
-        let new_me = match p.session() {
-            SessionState::SignedIn { me, .. } => Some(me.id),
-            _ => None,
+        let (new_me, is_owner) = match p.session() {
+            SessionState::SignedIn { me, .. } => {
+                (Some(me.id), me.level == crate::data::MemberLevel::Owner)
+            }
+            _ => (None, false),
         };
+        self.is_owner = is_owner;
         let new_members = p.members();
         if new_me != self.me || new_members != self.members {
             self.me = new_me;
@@ -684,7 +706,6 @@ impl TimelineView {
                 .collect();
             self.members = new_members;
             self.members_gen = self.members_gen.wrapping_add(1);
-            self.is_owner = crate::views::settings::i_am_owner(&self.services);
         }
         self.topic = crate::data::topic_or_chat(p.as_ref(), &g, &tid);
         self.open_group = p.groups().into_iter().find(|grp| grp.id == g);
@@ -818,21 +839,33 @@ impl TimelineView {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             true.hash(&mut h);
             self.members_gen.hash(&mut h);
+            self.v2_change_gen.hash(&mut h);
             for d in &decs {
                 d.id.hash(&mut h);
                 d.by.hash(&mut h);
                 d.at.hash(&mut h);
                 d.text.hash(&mut h);
             }
+            for r in &self.runs {
+                r.id.hash(&mut h);
+                r.bot_id.hash(&mut h);
+                r.status.hash(&mut h);
+                r.ended_at.hash(&mut h);
+            }
             if let Some(ch) = self.services.provider.topic_changes(g, tid) {
                 ch.number.hash(&mut h);
                 ch.additions.hash(&mut h);
                 ch.deletions.hash(&mut h);
+                ch.files.hash(&mut h);
+                ch.checks_passed.hash(&mut h);
+                ch.checks_total.hash(&mut h);
+                ch.state.hash(&mut h);
             }
             (decs, h.finish().max(1))
         } else {
             (Vec::new(), 0)
         };
+        self.v2_stamp = v2_stamp;
         let mut next = Vec::with_capacity(self.messages.len());
         for m in &self.messages {
             let k = model::key(m);
@@ -921,11 +954,19 @@ impl TimelineView {
         let state = cx.new(|cx| {
             gpui_component::text::TextViewState::markdown(initial.as_str(), cx).selectable(true)
         });
-        let last_blocks = Cell::new(state.read(cx).list_state().item_count());
+        let doc_sig = |s: &gpui_component::text::TextViewState| {
+            let rt = s.rendered_text();
+            (
+                s.list_state().item_count(),
+                rt.source().as_ptr() as usize,
+                rt.source().len(),
+            )
+        };
+        let last_doc = Cell::new(doc_sig(state.read(cx)));
         let key_owned = row_key.to_string();
         let sub = cx.observe(&state, move |this, s, cx| {
-            let blocks = s.read(cx).list_state().item_count();
-            if blocks != last_blocks.replace(blocks) {
+            let sig = doc_sig(s.read(cx));
+            if sig != last_doc.replace(sig) {
                 this.remeasure_key(&key_owned);
                 cx.notify();
             }

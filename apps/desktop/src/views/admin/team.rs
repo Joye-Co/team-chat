@@ -89,7 +89,11 @@ impl Team {
             return None;
         }
         let s = cx.new(|cx| InputState::new(window, cx).placeholder(m::TEAM_SEARCH));
-        let sub = cx.observe(&s, |_, _, cx| cx.notify());
+        let sub = cx.subscribe(&s, |_, _, e: &gpui_component::input::InputEvent, cx| {
+            if matches!(e, gpui_component::input::InputEvent::Change) {
+                cx.notify();
+            }
+        });
         self.search = Some(s);
         Some(sub)
     }

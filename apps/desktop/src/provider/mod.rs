@@ -141,6 +141,8 @@ struct Account {
     key: String,
     /// The Keychain account of its token.
     token_key: String,
+    /// Session generation bound to this account at `install` time.
+    generation: u64,
 }
 
 #[derive(Default)]
@@ -240,6 +242,19 @@ struct CoreCache {
     bot_signals: Mutex<(StoreCacheKey, BotSignalsMap)>,
 }
 
+impl CoreCache {
+    fn clear(&self) {
+        *lock(&self.directory) = None;
+        *lock(&self.groups) = None;
+        *lock(&self.side_chats) = None;
+        *lock(&self.topics) = Default::default();
+        *lock(&self.topic_by_id) = Default::default();
+        *lock(&self.artifact_by_id) = Default::default();
+        *lock(&self.quoted_by_id) = Default::default();
+        *lock(&self.bot_signals) = Default::default();
+    }
+}
+
 struct DirectorySnap {
     rows: Vec<Member>,
     by_id: HashMap<String, usize>,
@@ -304,7 +319,7 @@ impl CoreProvider {
 
     fn topic_cache_key(&self, a: &Account) -> TopicCacheKey {
         (
-            self.state().generation,
+            a.generation,
             a.client.store().revision(),
             self.shared.files.jobs_stamp(),
             self.shared.aliases_stamp.load(Ordering::Acquire),
@@ -589,6 +604,7 @@ impl CoreProvider {
         let generation = {
             let mut s = self.state();
             s.generation += 1;
+            let generation = s.generation;
             s.account = Some(Arc::new(Account {
                 client: client.clone(),
                 server_url: saved.server_url.clone(),
@@ -596,6 +612,7 @@ impl CoreProvider {
                 dir,
                 key: saved.key(),
                 token_key: saved.token_key().to_string(),
+                generation,
             }));
             s.session = None;
             s.adding = None;
@@ -609,6 +626,7 @@ impl CoreProvider {
             s.generation
         };
         self.bump_aliases();
+        self.shared.core_cache.clear();
         self.shared.files.reset();
         self.shared.cards.clear();
         self.shared.cards_v2.clear();
@@ -640,6 +658,7 @@ impl CoreProvider {
             s.account.take()
         };
         self.bump_aliases();
+        self.shared.core_cache.clear();
         self.shared.drafts.clear_all();
         self.shared.files.reset();
         self.shared.cards.clear();
@@ -1210,7 +1229,7 @@ impl CoreProvider {
 
     fn directory_snap(&self, a: &Account) -> Arc<DirectorySnap> {
         let key = (
-            self.state().generation,
+            a.generation,
             a.client.store().revision(),
             self.shared.avatar_stamp.load(Ordering::Acquire),
         );
@@ -1466,7 +1485,7 @@ impl ChatProvider for CoreProvider {
         let Some(a) = self.account() else {
             return Vec::new();
         };
-        let key = (self.state().generation, a.client.store().revision());
+        let key = (a.generation, a.client.store().revision());
         if let Some((k, list)) = lock(&self.shared.core_cache.groups).as_ref()
             && *k == key
         {
@@ -1892,7 +1911,7 @@ impl ChatProvider for CoreProvider {
     ) -> Option<crate::data::QuotedMessage> {
         let a = self.account()?;
         let store = a.client.store();
-        let key = (self.state().generation, store.revision());
+        let key = (a.generation, store.revision());
         let lookup = (quoting_id.to_string(), quoted_id.to_string());
         {
             let guard = lock(&self.shared.core_cache.quoted_by_id);
@@ -2285,7 +2304,7 @@ impl ChatProvider for CoreProvider {
         if pending_cid(&real).is_some() {
             return Default::default();
         }
-        let store_key = (self.state().generation, a.client.store().revision());
+        let store_key = (a.generation, a.client.store().revision());
         let lookup = (real.clone(), streaming_tail, ask_tail);
         {
             let guard = lock(&self.shared.core_cache.bot_signals);
@@ -2320,10 +2339,10 @@ impl ChatProvider for CoreProvider {
                 if maybe_card.is_some_and(|card| {
                     crate::views::cards::waits_for_viewer(&card)
                         && card.actions.as_ref().is_some_and(|acts| !acts.is_empty())
-                        && !self
-                            .shared
-                            .cards
-                            .presses(&a.client, &row.id)
+                        && !a
+                            .client
+                            .card_actions(&row.id)
+                            .unwrap_or_default()
                             .iter()
                             .any(|p| p.actor_id != row.author_id)
                 }) {
@@ -3291,7 +3310,7 @@ impl ChatProvider for CoreProvider {
         let Some(a) = self.account() else {
             return Default::default();
         };
-        let key = (self.state().generation, a.client.store().revision());
+        let key = (a.generation, a.client.store().revision());
         if let Some((k, set)) = lock(&self.shared.core_cache.side_chats).as_ref()
             && *k == key
         {

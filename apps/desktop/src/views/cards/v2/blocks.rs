@@ -2100,7 +2100,7 @@ fn group(
         .children(
             refs.iter()
                 .enumerate()
-                .map(|(j, b)| block(ctx, b, ix * 100 + j, window, cx)),
+                .map(|(j, b)| block(ctx, b, (ix + 1) * 100 + j, window, cx)),
         )
         .into_any_element()
 }

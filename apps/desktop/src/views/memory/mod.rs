@@ -266,6 +266,7 @@ impl MemoryBoard {
                 }
                 this.loading = false;
                 this.memories = Some(memories);
+                this.meta_cache.borrow_mut().1.clear();
                 this.day = Some(days.map(model::merge_days));
                 this.ai_off = ai_off;
                 cx.notify();

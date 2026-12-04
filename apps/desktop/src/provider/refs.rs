@@ -156,7 +156,7 @@ impl CoreProvider {
             return Vec::new();
         };
         let pkey = (
-            self.state().generation,
+            a.generation,
             a.client.store().revision(),
             self.shared.files.jobs_stamp(),
         );

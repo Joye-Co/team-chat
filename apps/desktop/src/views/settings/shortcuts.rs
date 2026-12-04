@@ -53,6 +53,11 @@ pub struct ShortcutRow {
 
 static KEYMAP_GEN: AtomicU64 = AtomicU64::new(1);
 
+/// Invalidates cached menu/shortcut rows when menus or bindings change.
+pub fn bump_keymap_gen() {
+    KEYMAP_GEN.fetch_add(1, Ordering::Release);
+}
+
 pub struct ShortcutsPage {
     filter: Entity<InputState>,
     /// Cached menu groups so scroll frames do not rebuild `app_menus()` and scan the keymap.

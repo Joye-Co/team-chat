@@ -237,16 +237,16 @@ async fn drive(services: Services, live: bool, cx: &mut AsyncApp) -> (bool, Valu
         Err(e) => return (false, json!({ "ok": false, "error": e })),
     };
 
-    // Every page can be shown.
+    // Every page can be shown. Use `show()` inside `handle.update` so every lazy
+    // pane is constructed synchronously without racing an unfocused paint timer.
     let mut pages_ok = true;
     for page in Page::ALL {
-        let shown = cx.update(|cx| {
-            view.update(cx, |v, cx| v.select(page, cx));
-            view.read(cx).page() == page
-        });
-        cx.background_executor()
-            .timer(Duration::from_millis(60))
-            .await;
+        let shown = handle
+            .update(cx, |_, window, cx| {
+                view.update(cx, |v, cx| v.show(page, window, cx));
+                view.read(cx).page() == page
+            })
+            .unwrap_or(false);
         pages_ok &= shown;
     }
     check(
@@ -494,10 +494,12 @@ async fn drive(services: Services, live: bool, cx: &mut AsyncApp) -> (bool, Valu
         }),
     );
     let _ = handle.update(cx, |_, window, cx| window.close_all_dialogs(cx));
+    let _ = handle.update(cx, |_, window, cx| {
+        view.update(cx, |v, cx| v.show(Page::Machines, window, cx));
+    });
     let Some(machines) = cx.update(|cx| view.read(cx).machines().cloned()) else {
         return (false, json!({ "ok": false, "error": "machines pane" }));
     };
-    cx.update(|cx| view.update(cx, |v, cx| v.select(Page::Machines, cx)));
     let listed = match &created {
         Some(c) => {
             let id = c.machine.id.clone();

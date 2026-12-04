@@ -130,7 +130,7 @@ struct PreparedBody {
     source: SharedString,
     inline: bool,
     has_mentions: bool,
-    has_fences: bool,
+    has_code_hint: bool,
     has_pipes: bool,
     diagram_fences: std::sync::Arc<[usize]>,
     blocks: std::cell::OnceCell<MdBlockRanges>,
@@ -214,14 +214,19 @@ fn prepare_body(
     let inline = marked.is_some();
     let source = SharedString::from(marked.unwrap_or(raw));
     let has_mentions = source.contains(MENTION_SCHEME) || source.contains(MENTION_ME_SCHEME);
-    let has_fences = source.contains("```") || source.contains("~~~");
+    let has_code_hint = source.contains("```")
+        || source.contains("~~~")
+        || source.starts_with("    ")
+        || source.starts_with('\t')
+        || source.contains("\n    ")
+        || source.contains("\n\t");
     let has_pipes = source.contains('|');
     let diagram_fences = std::sync::Arc::from(crate::diagrams::diagram_fences(&source, streaming));
     let prepared = std::rc::Rc::new(PreparedBody {
         source,
         inline,
         has_mentions,
-        has_fences,
+        has_code_hint,
         has_pipes,
         diagram_fences,
         blocks: std::cell::OnceCell::new(),
@@ -455,7 +460,9 @@ fn build_message_body(
         })
     });
     let code_refs = refs
-        .filter(|_| prepared.has_fences)
+        .filter(|_| {
+            prepared.has_code_hint && prepared.blocks().iter().any(|(k, _)| *k == MdBlock::Code)
+        })
         .map(|r| (r.clone(), source.clone()));
     // --- end inc-refs ---
     let mut extensions = base_extensions(prepared.has_mentions, inline);
@@ -474,6 +481,9 @@ fn build_message_body(
             2u8.hash(&mut h);
             tp.body.message_id.hash(&mut h);
             tp.body.block_offset.hash(&mut h);
+            tp.body.author.hash(&mut h);
+            tp.body.group_id.hash(&mut h);
+            tp.body.topic_id.hash(&mut h);
         }
         if let Some(d) = diagram_plugin {
             extensions = extensions.plugin(d);
@@ -1064,6 +1074,20 @@ mod tests {
             .read(|app| super::cached_card_body_id(&key, app))
             .expect("retained on text update");
         assert_eq!(id1, id3);
+    }
+
+    #[test]
+    fn indented_code_block_sets_code_hint_and_extracts_code_block() {
+        let p = super::prepare_body(
+            "示例：\n\n    let x = 1;\n    let y = 2;\n".into(),
+            &[],
+            false,
+            false,
+        );
+        assert!(p.has_code_hint);
+        assert!(p.blocks().iter().any(|(k, _)| *k == super::MdBlock::Code));
+        let plain = super::prepare_body("普通消息，没有代码块".into(), &[], false, false);
+        assert!(!plain.has_code_hint);
     }
 }
 
