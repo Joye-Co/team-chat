@@ -1285,10 +1285,55 @@ pub struct RunnerSetup {
     pub base_branch: Option<String>,
     /// The one computer that runs this member (1.2.2); `None` = any computer with the labels.
     pub machine_id: Option<String>,
+    /// Machine pool that runs this member (1.4.0); empty = none (fall back to `machine_id` or labels).
+    pub machine_ids: Vec<String>,
     /// The model id the CLI runs; `None` = the CLI's default.
     pub model: Option<String>,
     /// 思考强度 as the CLI spells it; `None` = the CLI's default.
     pub effort: Option<String>,
+}
+
+impl RunnerSetup {
+    /// Canonicalize selected computer IDs into `(machine_id, machine_ids)`:
+    /// 0 -> `(None, [])`, 1 -> `(Some(id), [])`, 2+ -> `(None, ids)` (trimmed, deduped, capped at 32).
+    pub fn canonical_machines(
+        ids: impl IntoIterator<Item = String>,
+    ) -> (Option<String>, Vec<String>) {
+        let mut clean = Vec::new();
+        for raw in ids {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || clean.iter().any(|existing| existing == trimmed) {
+                continue;
+            }
+            clean.push(trimmed.to_string());
+            if clean.len() >= chat_core::proto::bots::MAX_RUNNER_MACHINE_IDS {
+                break;
+            }
+        }
+        match clean.len() {
+            0 => (None, Vec::new()),
+            1 => (clean.into_iter().next(), Vec::new()),
+            _ => (None, clean),
+        }
+    }
+
+    /// Effective selected computer IDs: `machine_ids` when non-empty, else `[machine_id]` when set.
+    pub fn selected_machines(&self) -> Vec<String> {
+        if !self.machine_ids.is_empty() {
+            self.machine_ids.clone()
+        } else if let Some(id) = &self.machine_id {
+            vec![id.clone()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Store `ids` canonically across `machine_id` and `machine_ids`.
+    pub fn set_selected_machines(&mut self, ids: impl IntoIterator<Item = String>) {
+        let (single, pool) = Self::canonical_machines(ids);
+        self.machine_id = single;
+        self.machine_ids = pool;
+    }
 }
 
 /// What a save of the AI member edit sheet changes; a `None` field stays as it is.
@@ -1350,6 +1395,14 @@ pub struct MachineInfo {
     /// server tells admins and the computer's owner only, and a host-mode computer only when
     /// signed in).
     pub github: Option<MachineGithub>,
+    /// Operating system reported by the daemon ("macos", "linux", "windows", ...).
+    pub os: Option<String>,
+    /// Whether runs execute inside isolated VMs ("takeover-isolated" / "homes" feature or "vm" label).
+    pub is_vm: bool,
+    /// Host capabilities reported by the daemon (e.g. "sudo", "docker").
+    pub capabilities: Vec<String>,
+    /// Owner note describing what the computer is for / good at (max 300 chars).
+    pub note: Option<String>,
 }
 
 /// Usable (design-github-identity.zh.md §3.6): the GitHub sign-in a computer reports.
@@ -2290,6 +2343,14 @@ pub trait ChatProvider: Send + Sync + 'static {
     }
     /// Usable: renames a computer (a team one: admins; my own: me).
     fn rename_machine(&self, _machine_id: &str, _name: String) -> AdminReply<MachineInfo> {
+        reply_now(Err(AdminError::Unsupported))
+    }
+    /// Usable: updates a computer's note (`PATCH /v1/machines/:id`; `None` clears it).
+    fn set_machine_note(
+        &self,
+        _machine_id: &str,
+        _note: Option<String>,
+    ) -> AdminReply<MachineInfo> {
         reply_now(Err(AdminError::Unsupported))
     }
     /// How many tasks the computer does at once (`None`: its own config's number); whoever may

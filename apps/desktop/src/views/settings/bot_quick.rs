@@ -9,14 +9,14 @@ use gpui::{
     App, AppContext as _, Context, IntoElement, ParentElement, Render, Styled as _, Window, div,
     prelude::FluentBuilder as _, px,
 };
-use gpui_component::{
-    WindowExt as _,
-    menu::{DropdownMenu as _, PopupMenuItem},
-};
+use gpui_component::WindowExt as _;
 
 use super::{
     i_am_owner,
-    members::{PlaceView, machine_choice_text, open_edit_bot, placement_options},
+    members::{
+        PlaceOption, PlaceView, machine_pool_picker, open_edit_bot, placement_options,
+        toggle_machine_id,
+    },
     widgets::{self, Status, answer},
 };
 use crate::{
@@ -27,7 +27,7 @@ use crate::{
         avatar::name_beside_avatar,
         native::{PushSize, PushStyle, SheetLayout, SheetWidth, push_button, tokens},
     },
-    views::nav::dialogs::{sheet_form, sheet_form_row, sheet_form_row_wrap},
+    views::nav::dialogs::{sheet_form, sheet_form_row_wrap},
 };
 
 /// The member's runner and the team's computers as they load.
@@ -60,19 +60,20 @@ fn shows_for(member: &Member, owner: bool) -> bool {
 }
 
 /// The choices of 在哪台电脑干活 (as in the edit sheet: [`placement_options`]).
+#[allow(dead_code)]
 fn machine_options(
-    picked: Option<&str>,
+    picked: &[String],
     machines: &[MachineInfo],
     view: PlaceView,
-) -> Vec<(Option<String>, String)> {
+) -> Vec<PlaceOption> {
     placement_options(picked, machines, view)
 }
 
-/// The runner with computer `id` picked; `None` when nothing changes. A picked computer
-/// (or 任意) replaces the old hand-typed labels, as in the edit sheet.
-fn with_machine(r: &RunnerSetup, id: Option<String>) -> Option<RunnerSetup> {
+/// The runner with computers `ids` picked canonically; `None` when nothing changes. Picked
+/// computers (or 任意) replace the old hand-typed labels, as in the edit sheet.
+fn with_machines(r: &RunnerSetup, ids: Vec<String>) -> Option<RunnerSetup> {
     let mut after = r.clone();
-    after.machine_id = id;
+    after.set_selected_machines(ids);
     after.labels.clear();
     (after != *r).then_some(after)
 }
@@ -116,9 +117,16 @@ impl BotQuick {
         .detach();
     }
 
-    /// Saves computer `id`; the sheet shows it at once and goes back to the old one when
-    /// the save fails.
-    fn pick(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+    /// Saves `ids` canonically; the sheet shows it at once and goes back when the save fails.
+    fn toggle_machine(&mut self, id: String, cx: &mut Context<Self>) {
+        let Load::Loaded(Some(before)) = &self.runner else {
+            return;
+        };
+        let next = toggle_machine_id(&before.selected_machines(), id);
+        self.save_machines(next, cx);
+    }
+
+    fn save_machines(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
         if self.status.busy() {
             return;
         }
@@ -126,7 +134,7 @@ impl BotQuick {
             return;
         };
         let before = before.clone();
-        let Some(after) = with_machine(&before, id) else {
+        let Some(after) = with_machines(&before, ids) else {
             return;
         };
         let edit = BotMemberEdit {
@@ -160,64 +168,36 @@ impl BotQuick {
     fn fields(&self, r: &RunnerSetup, _window: &Window, cx: &mut Context<Self>) -> gpui::Div {
         let me = super::my_id(&self.services);
         let view = PlaceView::of(&self.services, self.this_machine.as_deref(), me.as_deref());
-        let picked = r.machine_id.clone();
-        // On somebody else's own computer the choice is theirs: shown, not offered.
-        if super::members::pinned_elsewhere(picked.as_deref(), &self.machines, me.as_deref())
-            .is_some()
-        {
-            let hint =
-                super::members::placement_hint(picked.as_deref(), &self.machines, view, |id| {
-                    self.services
-                        .provider
-                        .member(id)
-                        .map(|m| name_beside_avatar(&m.name).to_string())
-                });
-            return div().w_full().child(
-                sheet_form().child(sheet_form_row_wrap(
-                    s::RUNNER_MACHINE,
-                    tokens::height::DEFAULT,
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap(tokens::space::S4)
-                        .child(crate::ui::native::disabled_push(
-                            widgets::popup_fill(
-                                "quick-machine",
-                                machine_choice_text(picked.as_deref(), &self.machines, view),
-                                false,
-                                SheetWidth::Form,
-                                cx,
-                            ),
-                            true,
-                            cx,
-                        ))
-                        .children(hint.map(|h| widgets::quiet(h, cx))),
-                    cx,
-                )),
-            );
-        }
-        let options = machine_options(picked.as_deref(), &self.machines, view);
-        let shown = machine_choice_text(picked.as_deref(), &self.machines, view);
-        let view = cx.entity();
-        let select = widgets::popup_fill("quick-machine", shown, false, SheetWidth::Form, cx)
-            .dropdown_menu(move |menu, _, _| {
-                let menu = widgets::form_menu(menu, SheetWidth::Form);
-                options.iter().fold(menu, |menu, (id, text)| {
-                    let (id, view) = (id.clone(), view.clone());
-                    menu.item(
-                        PopupMenuItem::new(text.clone())
-                            .checked(id == picked)
-                            .on_click(move |_, _, cx| {
-                                let id = id.clone();
-                                view.update(cx, |q, cx| q.pick(id, cx))
-                            }),
-                    )
-                })
-            });
-        div()
-            .w_full()
-            .child(sheet_form().child(sheet_form_row(s::RUNNER_MACHINE, select, cx)))
+        let picked = r.selected_machines();
+        let services = self.services.clone();
+        let clear_view = cx.entity();
+        let toggle_view = cx.entity();
+        let picker = machine_pool_picker(
+            "quick-machine",
+            SheetWidth::Form,
+            &picked,
+            &self.machines,
+            view,
+            move |id| {
+                services
+                    .provider
+                    .member(id)
+                    .map(|m| name_beside_avatar(&m.name).to_string())
+            },
+            move |_, cx| {
+                clear_view.update(cx, |q, cx| q.save_machines(Vec::new(), cx));
+            },
+            move |id, _, cx| {
+                toggle_view.update(cx, |q, cx| q.toggle_machine(id, cx));
+            },
+            cx,
+        );
+        div().w_full().child(sheet_form().child(sheet_form_row_wrap(
+            s::RUNNER_MACHINE,
+            tokens::height::DEFAULT,
+            picker,
+            cx,
+        )))
     }
 }
 
@@ -310,7 +290,10 @@ pub fn open_bot_quick(services: Services, member: &Member, window: &mut Window, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data::{MemberKind, MemberLevel};
+    use crate::{
+        copy::fill,
+        data::{MemberKind, MemberLevel},
+    };
 
     fn machine(id: &str, name: &str) -> MachineInfo {
         MachineInfo {
@@ -320,15 +303,16 @@ mod tests {
         }
     }
 
-    fn runner(machine: Option<&str>, labels: &[&str]) -> RunnerSetup {
-        RunnerSetup {
+    fn runner(machines: &[&str], labels: &[&str]) -> RunnerSetup {
+        let mut r = RunnerSetup {
             runtime: "claude".into(),
             labels: labels.iter().map(|l| l.to_string()).collect(),
-            machine_id: machine.map(str::to_string),
             model: Some("m-1".into()),
             effort: Some("high".into()),
             ..Default::default()
-        }
+        };
+        r.set_selected_machines(machines.iter().map(|m| (*m).to_string()));
+        r
     }
 
     fn member(kind: MemberKind, deactivated: bool) -> Member {
@@ -358,48 +342,59 @@ mod tests {
     #[test]
     fn options_start_with_any_and_mark_this_computer() {
         let list = [machine("m-a", "甲"), machine("m-b", "乙")];
-        let options = machine_options(Some("m-b"), &list, alone(Some("m-a")));
-        let ids: Vec<_> = options.iter().map(|(id, _)| id.as_deref()).collect();
+        let options = machine_options(&["m-b".into()], &list, alone(Some("m-a")));
+        let ids: Vec<_> = options.iter().map(|o| o.id.as_deref()).collect();
         assert_eq!(ids, [None, Some("m-a"), Some("m-b")]);
-        assert_eq!(options[0].1, s::RUNNER_MACHINE_ANY);
+        assert_eq!(options[0].label, s::RUNNER_MACHINE_ANY);
         assert_eq!(
-            options[1].1,
+            options[1].label,
             fill(s::RUNNER_MACHINE_THIS, &[("name", "甲")])
         );
-        assert_eq!(options[2].1, "乙");
+        assert_eq!(options[2].label, "乙");
     }
 
     #[test]
     fn a_removed_computer_stays_listed_while_picked() {
         let list = [machine("m-a", "甲")];
-        let options = machine_options(Some("m-gone"), &list, alone(None));
+        let options = machine_options(&["m-gone".into()], &list, alone(None));
         assert_eq!(options.len(), 3);
-        assert_eq!(
-            options[1],
-            (Some("m-gone".into()), s::RUNNER_MACHINE_GONE.into())
-        );
+        assert_eq!(options[1].id.as_deref(), Some("m-gone"));
+        assert_eq!(options[1].label, s::RUNNER_MACHINE_GONE);
     }
 
     #[test]
-    fn picking_a_computer_keeps_the_rest_and_drops_labels() {
-        let before = runner(None, &["gpu"]);
-        let after = with_machine(&before, Some("m-a".into())).expect("a change");
-        assert_eq!(after.machine_id.as_deref(), Some("m-a"));
-        assert!(after.labels.is_empty());
-        assert_eq!(after.model, before.model);
-        assert_eq!(after.effort, before.effort);
-        assert_eq!(after.runtime, before.runtime);
+    fn picking_one_or_multiple_computers_keeps_the_rest_and_drops_labels() {
+        let before = runner(&[], &["gpu"]);
+        let one = with_machines(&before, vec!["m-a".into()]).expect("single change");
+        assert_eq!(one.machine_id.as_deref(), Some("m-a"));
+        assert!(one.machine_ids.is_empty());
+        assert!(one.labels.is_empty());
+        assert_eq!(one.model, before.model);
+        assert_eq!(one.effort, before.effort);
+        assert_eq!(one.runtime, before.runtime);
+
+        let multi = with_machines(&one, vec!["m-a".into(), "m-b".into()]).expect("pool change");
+        assert_eq!(multi.machine_id, None);
+        assert_eq!(multi.machine_ids, ["m-a", "m-b"]);
+        assert_eq!(multi.selected_machines(), ["m-a", "m-b"]);
     }
 
     #[test]
-    fn picking_the_same_computer_saves_nothing() {
+    fn picking_the_same_computers_saves_nothing() {
         assert_eq!(
-            with_machine(&runner(Some("m-a"), &[]), Some("m-a".into())),
+            with_machines(&runner(&["m-a"], &[]), vec!["m-a".into()]),
             None
         );
-        assert_eq!(with_machine(&runner(None, &[]), None), None);
+        assert_eq!(
+            with_machines(
+                &runner(&["m-a", "m-b"], &[]),
+                vec!["m-a".into(), "m-b".into()]
+            ),
+            None
+        );
+        assert_eq!(with_machines(&runner(&[], &[]), Vec::new()), None);
         // 任意 over hand-typed labels still clears them.
-        assert!(with_machine(&runner(None, &["gpu"]), None).is_some());
+        assert!(with_machines(&runner(&[], &["gpu"]), Vec::new()).is_some());
     }
 
     #[test]

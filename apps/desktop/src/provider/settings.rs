@@ -120,6 +120,7 @@ fn non_empty(text: Option<String>) -> Option<String> {
 /// The `PUT /v1/bots/:id/runner` body for what the sheet shows: a repo that
 /// looks like a URL is a URL, anything else a folder on the machine.
 fn runner_request(runner: RunnerSetup) -> SetBotRunnerRequest {
+    let selected = runner.selected_machines();
     let repo = non_empty(runner.repo).map(|r| {
         if r.contains("://") || r.starts_with("git@") {
             RunnerRepo {
@@ -133,6 +134,12 @@ fn runner_request(runner: RunnerSetup) -> SetBotRunnerRequest {
             }
         }
     });
+    let (single, pool) = RunnerSetup::canonical_machines(selected);
+    let (machine_id, machine_ids) = match (single, pool.is_empty()) {
+        (None, true) => (Some(None), Some(None)),
+        (Some(one), true) => (Some(Some(one)), Some(None)),
+        (_, false) => (Some(None), Some(Some(pool))),
+    };
     SetBotRunnerRequest {
         runtime: runner.runtime.trim().to_string(),
         labels: Some(
@@ -146,7 +153,9 @@ fn runner_request(runner: RunnerSetup) -> SetBotRunnerRequest {
         repo,
         base_branch: non_empty(runner.base_branch),
         // Always sent: `null` lets any computer run it again.
-        machine_id: Some(non_empty(runner.machine_id)),
+        machine_id,
+        // Always sent: `null` clears the machine pool when 0 or 1 machine is picked.
+        machine_ids,
         model: non_empty(runner.model),
         // Always sent: `null` goes back to the CLI's default.
         effort: Some(non_empty(runner.effort)),
@@ -167,6 +176,27 @@ fn runner_update(setup: RunnerSetup, old: Option<&proto::BotRunner>) -> SetBotRu
 
 /// What the edit sheet shows of a stored runner.
 pub(super) fn runner_setup(r: &proto::BotRunner) -> RunnerSetup {
+    let mut ids: Vec<String> = Vec::new();
+    for id in r.machine_ids.iter().flatten() {
+        let id = id.trim();
+        if !id.is_empty() && !ids.iter().any(|x| x == id) {
+            ids.push(id.to_string());
+        }
+    }
+    if ids.is_empty()
+        && let Some(id) = r
+            .machine_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        ids.push(id.to_string());
+    }
+    let (machine_id, machine_ids) = match ids.as_slice() {
+        [] => (None, Vec::new()),
+        [one] => (Some(one.clone()), Vec::new()),
+        _ => (None, ids),
+    };
     RunnerSetup {
         runtime: r.runtime.clone(),
         labels: r.labels.clone(),
@@ -175,7 +205,8 @@ pub(super) fn runner_setup(r: &proto::BotRunner) -> RunnerSetup {
             .as_ref()
             .and_then(|repo| repo.url.clone().or_else(|| repo.path.clone())),
         base_branch: r.base_branch.clone(),
-        machine_id: r.machine_id.clone(),
+        machine_id,
+        machine_ids,
         model: r.model.clone(),
         effort: r.effort.clone(),
     }
@@ -251,6 +282,12 @@ pub(super) fn machine(m: &proto::Machine) -> MachineInfo {
             state: g.state.clone(),
             login: g.login.clone(),
         }),
+        os: m.os.clone(),
+        is_vm: m.features.iter().flatten().any(|f| {
+            f == proto::machine::feature::TAKEOVER_ISOLATED || f == proto::machine::feature::HOMES
+        }) || m.labels.iter().any(|l| l.eq_ignore_ascii_case("vm")),
+        capabilities: m.capabilities.clone().unwrap_or_default(),
+        note: m.note.clone(),
     }
 }
 
@@ -795,6 +832,7 @@ impl CoreProvider {
                 name,
                 labels: (!labels.is_empty()).then_some(labels),
                 personal,
+                note: None,
             };
             let r = client
                 .http()
@@ -814,25 +852,28 @@ impl CoreProvider {
         })
     }
 
-    /// `PATCH /v1/machines/:id`: a new name, or `owner` (`Some(Some("me"))` 改成我的电脑,
-    /// `Some(None)` 交给团队).
+    /// `PATCH /v1/machines/:id`: a new name, `owner` (`Some(Some("me"))` 改成我的电脑,
+    /// `Some(None)` 交给团队), `parallel_runs`, or `note` (`Some(None)` clears it).
     pub(super) fn update_machine_inner(
         &self,
         machine_id: &str,
         name: Option<String>,
         owner: Option<Option<String>>,
         parallel_runs: Option<Option<u32>>,
+        note: Option<Option<String>>,
     ) -> AdminReply<MachineInfo> {
         let name = name.map(|n| n.trim().to_string());
         if name.as_deref() == Some("") {
             return reply_now(Err(AdminError::Invalid));
         }
+        let note = note.map(|n| non_empty(n));
         let id = machine_id.to_string();
         self.request(move |client, _| async move {
             let req = proto::UpdateMachineRequest {
                 name,
                 owner,
                 parallel_runs,
+                note,
             };
             let m = client
                 .http()
@@ -1093,6 +1134,7 @@ mod tests {
             repo: None,
             base_branch: None,
             machine_id: None,
+            machine_ids: vec![],
             model: Some("new-model".into()),
             effort: Some("high".into()),
         };
@@ -1508,5 +1550,68 @@ mod tests {
     fn header_keeps_description() {
         let h = diagnostics_header("  发送失败  ");
         assert!(h.starts_with("description: 发送失败\n"));
+    }
+
+    #[test]
+    fn runner_request_and_setup_canonicalize_machine_ids() {
+        let empty = runner_request(RunnerSetup {
+            runtime: "claude".into(),
+            ..Default::default()
+        });
+        assert_eq!(empty.machine_id, Some(None));
+        assert_eq!(empty.machine_ids, Some(None));
+
+        let single = runner_request(RunnerSetup {
+            runtime: "claude".into(),
+            machine_ids: vec!["m1".into()],
+            ..Default::default()
+        });
+        assert_eq!(single.machine_id, Some(Some("m1".into())));
+        assert_eq!(single.machine_ids, Some(None));
+
+        let multi = runner_request(RunnerSetup {
+            runtime: "claude".into(),
+            machine_ids: vec!["m1".into(), "m2".into(), "m1".into()],
+            ..Default::default()
+        });
+        assert_eq!(multi.machine_id, Some(None));
+        assert_eq!(
+            multi.machine_ids,
+            Some(Some(vec!["m1".into(), "m2".into()]))
+        );
+
+        let round_trip = runner_setup(&proto::BotRunner {
+            bot_id: "b1".into(),
+            runtime: "claude".into(),
+            labels: Vec::new(),
+            repo: None,
+            base_branch: None,
+            env_allowlist: Vec::new(),
+            enabled: true,
+            updated_at: 0,
+            machine_id: None,
+            machine_ids: Some(vec!["m1".into(), "m2".into()]),
+            model: None,
+            effort: None,
+        });
+        assert_eq!(round_trip.machine_id, None);
+        assert_eq!(round_trip.machine_ids, vec!["m1", "m2"]);
+        assert_eq!(round_trip.selected_machines(), vec!["m1", "m2"]);
+    }
+
+    #[test]
+    fn machine_maps_os_mode_capabilities_and_note() {
+        let mut raw = sample_machine();
+        raw.os = Some("linux".into());
+        raw.features = Some(vec![
+            chat_core::proto::machine::feature::TAKEOVER_ISOLATED.into(),
+        ]);
+        raw.capabilities = Some(vec!["sudo".into(), "docker".into()]);
+        raw.note = Some("适合 Linux 集成测试".into());
+        let mapped = machine(&raw);
+        assert_eq!(mapped.os.as_deref(), Some("linux"));
+        assert!(mapped.is_vm);
+        assert_eq!(mapped.capabilities, ["sudo", "docker"]);
+        assert_eq!(mapped.note.as_deref(), Some("适合 Linux 集成测试"));
     }
 }

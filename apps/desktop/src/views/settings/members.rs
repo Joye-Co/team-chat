@@ -7,8 +7,8 @@
 
 use gpui::{
     App, AppContext as _, Context, ElementId, Entity, Focusable as _, InteractiveElement as _,
-    IntoElement, ParentElement, Render, SharedString, Styled, Subscription, Window, div,
-    prelude::FluentBuilder as _, px,
+    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement as _,
+    StyleRefinement, Styled, Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
     Disableable as _, WindowExt as _,
@@ -16,13 +16,16 @@ use gpui_component::{
     clipboard::Clipboard,
     input::{InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
+    popover::Popover,
 };
 
 use super::{
     i_am_owner,
     widgets::{self, Status, answer},
 };
-use crate::views::nav::dialogs::{sheet_form, sheet_form_row, sheet_form_row_wrap};
+use crate::views::nav::dialogs::{
+    form_field_width, sheet_form, sheet_form_row, sheet_form_row_wrap,
+};
 use crate::{
     app::{Changes, Services},
     characters::{self, CharacterId, CharacterStatus},
@@ -36,10 +39,11 @@ use crate::{
     ui::{
         self,
         native::{
-            AlertLayout, BadgeState, FormRow, GroupedForm, NativeSwitch, NativeTextField,
-            NativeType as _, PushSize, PushStyle, SearchField, SectionTitle, SheetLayout,
-            SheetWidth, StatusBadge, alert_button, disabled_push, inline_commit, metrics,
-            native_colors, page::outline_badge, push_button, tokens,
+            AlertLayout, BadgeState, FormRow, GroupedForm, MenuRow, NativeCheckbox, NativeSwitch,
+            NativeTextField, NativeType as _, PushSize, PushStyle, SearchField, SectionTitle,
+            SheetLayout, SheetWidth, StatusBadge, alert_button, disabled_push, inline_commit,
+            menu_separator, menu_surface, metrics, native_colors, page::outline_badge, push_button,
+            tokens,
         },
     },
 };
@@ -1564,6 +1568,7 @@ fn clean_runner(r: &RunnerSetup) -> RunnerSetup {
             .filter(|t| !t.is_empty())
             .map(str::to_string)
     };
+    let (machine_id, machine_ids) = RunnerSetup::canonical_machines(r.selected_machines());
     RunnerSetup {
         runtime: r.runtime.trim().to_string(),
         labels: r
@@ -1574,7 +1579,8 @@ fn clean_runner(r: &RunnerSetup) -> RunnerSetup {
             .collect(),
         repo: text(&r.repo),
         base_branch: text(&r.base_branch),
-        machine_id: text(&r.machine_id),
+        machine_id,
+        machine_ids,
         model: text(&r.model),
         effort: text(&r.effort),
     }
@@ -1600,17 +1606,17 @@ impl RuntimeOption {
     }
 }
 
-/// The 运行方式 of the picked computer, else of every computer, in the order they report
+/// The 运行方式 of the picked computers, else of every computer, in the order they report
 /// them. Two that people know by the same name keep their configured names after it.
 pub fn runtime_options(
     machines: &[MachineInfo],
-    machine: Option<&str>,
+    picked: &[String],
     logins: &std::collections::HashMap<String, Vec<chat_core::proto::monitor::MonitorCli>>,
 ) -> Vec<RuntimeOption> {
     let mut out: Vec<RuntimeOption> = Vec::new();
     for m in machines
         .iter()
-        .filter(|m| machine.is_none_or(|id| m.id == id))
+        .filter(|m| picked.is_empty() || picked.iter().any(|id| id == &m.id))
     {
         for c in &m.clis {
             let login = logins
@@ -1639,18 +1645,18 @@ pub fn runtime_options(
 }
 
 /// The models and 思考强度 a runtime offers on the computers that can run the member: the
-/// picked computer only, else every computer that has the runtime. Models keep their first
+/// picked computers only, else every computer that has the runtime. Models keep their first
 /// report; efforts are the union in order.
 pub(super) fn cli_choices(
     machines: &[MachineInfo],
     runtime: &str,
-    machine: Option<&str>,
+    picked: &[String],
 ) -> (Vec<ModelChoice>, Vec<String>) {
     let mut models: Vec<ModelChoice> = Vec::new();
     let mut efforts: Vec<String> = Vec::new();
     let clis = machines
         .iter()
-        .filter(|m| machine.is_none_or(|id| m.id == id))
+        .filter(|m| picked.is_empty() || picked.iter().any(|id| id == &m.id))
         .flat_map(|m| m.clis.iter())
         .filter(|c| c.runtime == runtime);
     for c in clis {
@@ -1741,18 +1747,15 @@ impl<'a> PlaceView<'a> {
     }
 }
 
-/// How 在哪台电脑干活 names a choice: any computer (any team computer when more than one person
-/// uses the server), a computer by name (this one marked 这台电脑; otherwise 团队 or 我的 once
-/// other people use the server), or a computer that is no longer in the list.
-pub fn machine_choice_text(id: Option<&str>, machines: &[MachineInfo], v: PlaceView) -> String {
-    let Some(id) = id else {
-        return if v.solo {
-            s::RUNNER_MACHINE_ANY
-        } else {
-            s::BOT_PLACE_ANY_TEAM
-        }
-        .to_string();
-    };
+/// One choice in 在哪台电脑干活: `id == None` means any computer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlaceOption {
+    pub id: Option<String>,
+    pub label: String,
+    pub meta: Option<String>,
+}
+
+fn single_machine_label(id: &str, machines: &[MachineInfo], v: PlaceView) -> String {
     match machines.iter().find(|m| m.id == id) {
         Some(m) if v.this == Some(id) => fill(s::RUNNER_MACHINE_THIS, &[("name", &m.name)]),
         Some(m) if v.solo => m.name.clone(),
@@ -1765,62 +1768,94 @@ pub fn machine_choice_text(id: Option<&str>, machines: &[MachineInfo], v: PlaceV
     }
 }
 
-/// The choices of 在哪台电脑干活 (design-roles 3.9): any computer, the picked one when it is no
-/// longer in the list, then the team's computers and my own. Other people's own computers are
-/// theirs to place AI members on (the server refuses it, `machine.not_yours`).
+/// How 在哪台电脑干活 names the current selection: any computer, a single computer, or a summary
+/// when multiple computers are picked.
+pub fn machine_choice_text(picked: &[String], machines: &[MachineInfo], v: PlaceView) -> String {
+    match picked {
+        [] => if v.solo {
+            s::RUNNER_MACHINE_ANY
+        } else {
+            s::BOT_PLACE_ANY_TEAM
+        }
+        .to_string(),
+        [only] => single_machine_label(only, machines, v),
+        many => {
+            let first = machines
+                .iter()
+                .find(|m| m.id == many[0])
+                .map(|m| m.name.as_str())
+                .unwrap_or(s::RUNNER_MACHINE_GONE);
+            fill(
+                s::BOT_PLACE_MULTI,
+                &[("first", first), ("n", &many.len().to_string())],
+            )
+        }
+    }
+}
+
+/// The choices of 在哪台电脑干活 (design-roles 3.9): any computer, any picked ones no longer
+/// in the list, then the team's computers and my own. Other people's own computers are theirs
+/// to place AI members on (the server refuses it, `machine.not_yours`).
 pub fn placement_options(
-    picked: Option<&str>,
+    picked: &[String],
     machines: &[MachineInfo],
     v: PlaceView,
-) -> Vec<(Option<String>, String)> {
-    let mut options = vec![(None, machine_choice_text(None, machines, v))];
-    if let Some(id) = picked.filter(|id| !machines.iter().any(|m| m.id == *id)) {
-        options.push((
-            Some(id.to_string()),
-            machine_choice_text(Some(id), machines, v),
-        ));
+) -> Vec<PlaceOption> {
+    let mut options = vec![PlaceOption {
+        id: None,
+        label: machine_choice_text(&[], machines, v),
+        meta: None,
+    }];
+    for id in picked {
+        if !machines.iter().any(|m| &m.id == id) {
+            options.push(PlaceOption {
+                id: Some(id.clone()),
+                label: single_machine_label(id, machines, v),
+                meta: None,
+            });
+        }
     }
     options.extend(
         machines
             .iter()
             .filter(|m| m.ownership(v.me) != Ownership::Theirs)
-            .map(|m| {
-                (
-                    Some(m.id.clone()),
-                    machine_choice_text(Some(&m.id), machines, v),
-                )
+            .map(|m| PlaceOption {
+                id: Some(m.id.clone()),
+                label: single_machine_label(&m.id, machines, v),
+                meta: super::machines::machine_summary_meta(m),
             }),
     );
     options
 }
 
-/// The picked computer when it is somebody else's own computer: the choice is theirs, so the
-/// sheet shows it read-only with [`s::BOT_PINNED_OTHER_HINT`].
+/// The picked computer when it belongs to somebody else: the choice is theirs, so the sheet
+/// shows it read-only with [`s::BOT_PINNED_OTHER_HINT`].
 pub fn pinned_elsewhere<'a>(
-    picked: Option<&str>,
+    picked: &[String],
     machines: &'a [MachineInfo],
     me: Option<&str>,
 ) -> Option<&'a MachineInfo> {
-    let id = picked?;
-    machines
-        .iter()
-        .find(|m| m.id == id && m.ownership(me) == Ownership::Theirs)
+    picked.iter().find_map(|id| {
+        machines
+            .iter()
+            .find(|m| &m.id == id && m.ownership(me) == Ownership::Theirs)
+    })
 }
 
 /// A stored placement this sheet may not end: the member sits on somebody else's own computer,
 /// or the computers have not loaded, so that cannot be ruled out yet. 工作方式 stays put then;
 /// switching to 外部接入 would take the member off a computer that is its owner's to change.
 pub fn placement_locked(
-    stored: Option<&str>,
+    stored: &[String],
     machines: &[MachineInfo],
     machines_loaded: bool,
     me: Option<&str>,
 ) -> bool {
-    stored.is_some() && (!machines_loaded || pinned_elsewhere(stored, machines, me).is_some())
+    !stored.is_empty() && (!machines_loaded || pinned_elsewhere(stored, machines, me).is_some())
 }
 
 /// The line under 运行方式 when the picked one is signed out: on the picked computer, or on
-/// every computer when none is picked.
+/// every computer when none (or multiple) is picked.
 pub fn signed_out_hint(name: &str, machine: Option<&str>) -> String {
     match machine {
         Some(machine) => fill(
@@ -1831,18 +1866,55 @@ pub fn signed_out_hint(name: &str, machine: Option<&str>) -> String {
     }
 }
 
-/// The line under 在哪台电脑干活: on my own computer only my work is done there; on someone
-/// else's, only theirs. Nothing when one person uses the server.
+/// The line under 在哪台电脑干活: explains multi-computer selection in plain Chinese, my own
+/// computer semantics, or somebody else's pinned placement.
 pub fn placement_hint(
-    picked: Option<&str>,
+    picked: &[String],
     machines: &[MachineInfo],
     v: PlaceView,
     person: impl Fn(&str) -> Option<String>,
 ) -> Option<String> {
+    if !v.solo
+        && let Some(other) = pinned_elsewhere(picked, machines, v.me)
+    {
+        let who = other
+            .owner_id
+            .as_deref()
+            .and_then(person)
+            .unwrap_or_default();
+        return Some(fill(s::BOT_PINNED_OTHER_HINT, &[("person", &who)]));
+    }
+    if picked.len() >= 2 {
+        let names = picked
+            .iter()
+            .map(|id| {
+                machines
+                    .iter()
+                    .find(|m| &m.id == id)
+                    .map(|m| m.name.as_str())
+                    .unwrap_or(s::RUNNER_MACHINE_GONE)
+            })
+            .collect::<Vec<_>>()
+            .join("、");
+        let mut hint = fill(s::BOT_PLACE_MULTI_HINT, &[("names", &names)]);
+        let has_mine = !v.solo
+            && picked.iter().any(|id| {
+                machines
+                    .iter()
+                    .find(|m| &m.id == id)
+                    .is_some_and(|m| m.ownership(v.me) == Ownership::Mine)
+            });
+        if has_mine {
+            hint.push('\n');
+            hint.push_str(s::BOT_PLACE_MINE_MULTI_HINT);
+        }
+        return Some(hint);
+    }
     if v.solo {
         return None;
     }
-    let m = machines.iter().find(|m| Some(m.id.as_str()) == picked)?;
+    let only = picked.first()?;
+    let m = machines.iter().find(|m| &m.id == only)?;
     match m.ownership(v.me) {
         Ownership::Mine => Some(s::BOT_PLACE_MINE_HINT.to_string()),
         Ownership::Theirs => {
@@ -1850,6 +1922,141 @@ pub fn placement_hint(
             Some(fill(s::BOT_PINNED_OTHER_HINT, &[("person", &who)]))
         }
         Ownership::Team => None,
+    }
+}
+
+/// Toggle `id` in a selected-computer list (preserving order, capping at `MAX_RUNNER_MACHINE_IDS`).
+pub(super) fn toggle_machine_id(picked: &[String], id: String) -> Vec<String> {
+    let mut next = picked.to_vec();
+    if let Some(pos) = next.iter().position(|x| x == &id) {
+        next.remove(pos);
+    } else if next.len() < chat_core::proto::bots::MAX_RUNNER_MACHINE_IDS {
+        next.push(id);
+    }
+    next
+}
+
+/// Shared multi-computer picker control + explanatory hint under 在哪台电脑干活.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn machine_pool_picker(
+    id: impl Into<ElementId>,
+    width: SheetWidth,
+    picked: &[String],
+    machines: &[MachineInfo],
+    view: PlaceView,
+    person: impl Fn(&str) -> Option<String>,
+    on_clear: impl Fn(&mut Window, &mut App) + 'static,
+    on_toggle: impl Fn(String, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> gpui::AnyElement {
+    let id: ElementId = id.into();
+    let shown = machine_choice_text(picked, machines, view);
+    let elsewhere = pinned_elsewhere(picked, machines, view.me).is_some();
+    let place_hint = placement_hint(picked, machines, view, person);
+
+    let control: gpui::AnyElement = if elsewhere {
+        // Somebody else's computer: a set value that cannot be changed
+        // here is the same select, disabled (2.8).
+        disabled_push(widgets::popup_fill(id, shown, false, width, cx), true, cx).into_any_element()
+    } else {
+        let options = placement_options(picked, machines, view);
+        let picked_set = picked.to_vec();
+        let on_clear = std::rc::Rc::new(on_clear);
+        let on_toggle = std::rc::Rc::new(on_toggle);
+        let popover_id = ElementId::Name(format!("{id}-popover").into());
+        Popover::new(popover_id)
+            .anchor(gpui::Anchor::TopLeft)
+            .appearance(false)
+            .trigger_style(StyleRefinement::default().w_full())
+            .trigger(widgets::popup_fill(id, shown, false, width, cx))
+            .content(move |_, _window, cx| {
+                let k = native_colors(cx);
+                let pop = cx.entity();
+                let mut rows = options.iter().enumerate();
+                let mut list = div()
+                    .id("machine-pool-options")
+                    .max_h(px(260.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col();
+                let any_row = rows.next().map(|(_, opt)| {
+                    let on_clear = on_clear.clone();
+                    let pop = pop.clone();
+                    div()
+                        .id("machine-pool-any")
+                        .rounded(metrics::MENU_ROW_RADIUS)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(k.fill_hover))
+                        .on_click(move |_, window, cx| {
+                            on_clear(window, cx);
+                            pop.update(cx, |st, cx| st.dismiss(window, cx));
+                        })
+                        .child(MenuRow::new(opt.label.clone()).checked(picked_set.is_empty()))
+                });
+                for (ix, opt) in rows {
+                    let Some(mid) = opt.id.clone() else {
+                        continue;
+                    };
+                    let checked = picked_set.iter().any(|x| x == &mid);
+                    let on_toggle = on_toggle.clone();
+                    list = list.child(
+                        div()
+                            .id(("machine-pool-row", ix))
+                            .flex_none()
+                            .h(tokens::height::SM)
+                            .px(metrics::MENU_ROW_PAD)
+                            .rounded(metrics::MENU_ROW_RADIUS)
+                            .flex()
+                            .items_center()
+                            .gap(tokens::space::S8)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(k.fill_hover))
+                            .on_click(move |_, window, cx| {
+                                on_toggle(mid.clone(), window, cx);
+                            })
+                            .child(NativeCheckbox::new(("machine-pool-check", ix), checked))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .n_body()
+                                    .text_color(k.label)
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .child(opt.label.clone()),
+                            )
+                            .when_some(opt.meta.clone(), |d, meta| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .pl(tokens::space::S12)
+                                        .n_footnote()
+                                        .text_color(k.secondary)
+                                        .whitespace_nowrap()
+                                        .child(meta),
+                                )
+                            }),
+                    );
+                }
+                menu_surface(cx)
+                    .min_w(form_field_width(width))
+                    .max_w(px(460.))
+                    .when_some(any_row, |m, r| m.child(r).child(menu_separator(false, cx)))
+                    .child(list)
+            })
+            .into_any_element()
+    };
+
+    match place_hint {
+        Some(hint) => div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(tokens::space::S4)
+            .child(control)
+            .child(widgets::quiet(hint, cx))
+            .into_any_element(),
+        None => control,
     }
 }
 
@@ -1918,8 +2125,8 @@ pub struct BotForm {
     logins: std::collections::HashMap<String, Vec<chat_core::proto::monitor::MonitorCli>>,
     /// This Mac's machine id, marked 这台电脑 in the list.
     this_machine: Option<String>,
-    /// The one computer picked to run this member; `None` = any free computer.
-    machine: Option<String>,
+    /// The computers picked to run this member; empty = any free computer.
+    machines_picked: Vec<String>,
     /// The computer was picked by hand (or loaded from the member): this computer is no
     /// longer the default.
     machine_chosen: bool,
@@ -1990,7 +2197,7 @@ impl BotForm {
             machines_fixed: false,
             logins: Default::default(),
             this_machine,
-            machine: None,
+            machines_picked: Vec::new(),
             machine_chosen: false,
             model: None,
             model_input,
@@ -2048,7 +2255,7 @@ impl BotForm {
     pub fn preview_no_computers(&mut self, cx: &mut Context<Self>) {
         self.machines.clear();
         self.logins.clear();
-        self.machine = None;
+        self.machines_picked.clear();
         self.machines_load = MachinesLoad::Loaded;
         self.machines_fixed = true;
         self.runner = true;
@@ -2156,7 +2363,7 @@ impl BotForm {
         };
         set(&self.runtime, r.runtime.clone(), window, cx);
         set(&self.labels, r.labels.join(", "), window, cx);
-        self.machine = r.machine_id.clone();
+        self.machines_picked = r.selected_machines();
         self.machine_chosen = true;
         self.model = r.model.clone();
         self.effort = r.effort.clone();
@@ -2199,9 +2406,9 @@ impl BotForm {
         }
     }
 
-    /// The 运行方式 the picked computer (or any computer) offers.
+    /// The 运行方式 the picked computers (or any computer) offer.
     fn runtime_options(&self) -> Vec<RuntimeOption> {
-        runtime_options(&self.machines, self.machine.as_deref(), &self.logins)
+        runtime_options(&self.machines, &self.machines_picked, &self.logins)
     }
 
     /// The 运行方式 the member gets: the one picked, else the only one there is.
@@ -2223,11 +2430,16 @@ impl BotForm {
             return;
         }
         let me = super::my_id(&self.services);
-        self.machine = self.this_machine.clone().filter(|id| {
-            self.machines
-                .iter()
-                .any(|m| &m.id == id && m.ownership(me.as_deref()) != Ownership::Theirs)
-        });
+        self.machines_picked = self
+            .this_machine
+            .clone()
+            .filter(|id| {
+                self.machines
+                    .iter()
+                    .any(|m| &m.id == id && m.ownership(me.as_deref()) != Ownership::Theirs)
+            })
+            .into_iter()
+            .collect();
     }
 
     /// 在哪台电脑干活 picked: the hand-typed labels no longer count.
@@ -2237,7 +2449,21 @@ impl BotForm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.machine = id;
+        self.machines_picked = id.into_iter().collect();
+        self.machine_chosen = true;
+        self.labels
+            .update(cx, |st, cx| st.set_value(String::new(), window, cx));
+        cx.notify();
+    }
+
+    /// Toggle one computer in 在哪台电脑干活, clearing the legacy hand-typed labels.
+    pub(super) fn toggle_machine(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.machines_picked = toggle_machine_id(&self.machines_picked, id);
         self.machine_chosen = true;
         self.labels
             .update(cx, |st, cx| st.set_value(String::new(), window, cx));
@@ -2254,12 +2480,15 @@ impl BotForm {
         let branch = self.value(&self.branch, cx);
         let (model, effort) =
             own_model_choice(self.own_model, self.model_value(cx), self.effort.clone());
+        let (machine_id, machine_ids) =
+            RunnerSetup::canonical_machines(self.machines_picked.clone());
         Some(RunnerSetup {
             runtime: self.runtime_value(cx),
             labels: widgets::split_labels(&self.value(&self.labels, cx)),
             repo: (!repo.is_empty()).then_some(repo),
             base_branch: (!branch.is_empty()).then_some(branch),
-            machine_id: self.machine.clone(),
+            machine_id,
+            machine_ids,
             model,
             effort,
         })
@@ -2270,7 +2499,7 @@ impl BotForm {
         let (models, _) = cli_choices(
             &self.machines,
             &self.runtime_value(cx),
-            self.machine.as_deref(),
+            &self.machines_picked,
         );
         if models.is_empty() {
             let typed = self.value(&self.model_input, cx);
@@ -2291,8 +2520,8 @@ impl BotForm {
             return None;
         };
         let me = super::my_id(&self.services);
-        let machine =
-            pinned_elsewhere(stored.machine_id.as_deref(), &self.machines, me.as_deref())?;
+        let stored_machines = stored.selected_machines();
+        let machine = pinned_elsewhere(&stored_machines, &self.machines, me.as_deref())?;
         let owner = self
             .services
             .provider
@@ -2310,7 +2539,7 @@ impl BotForm {
             return false;
         };
         placement_locked(
-            stored.machine_id.as_deref(),
+            &stored.selected_machines(),
             &self.machines,
             matches!(self.machines_load, MachinesLoad::Loaded),
             super::my_id(&self.services).as_deref(),
@@ -2648,7 +2877,7 @@ impl Render for BotForm {
             // not asked; typed only when no computer has reported yet.
             let typed = self.value(&self.runtime, cx);
             let current = self.runtime_value(cx);
-            let (models, efforts) = cli_choices(&self.machines, &current, self.machine.as_deref());
+            let (models, efforts) = cli_choices(&self.machines, &current, &self.machines_picked);
             let mut known = self.runtime_options();
             // A signed-out only one stays in sight, with its mark.
             let only = matches!(known.as_slice(), [o] if !o.signed_out && (typed.is_empty() || typed == o.runtime));
@@ -2664,11 +2893,14 @@ impl Render for BotForm {
                 );
             }
             // The picked one cannot work until it is signed in: said under the row.
-            let picked_name = self
-                .machine
-                .as_deref()
-                .and_then(|id| self.machines.iter().find(|m| m.id == id))
-                .map(|m| m.name.as_str());
+            let picked_name = match self.machines_picked.as_slice() {
+                [only] => self
+                    .machines
+                    .iter()
+                    .find(|m| &m.id == only)
+                    .map(|m| m.name.as_str()),
+                _ => None,
+            };
             let signed_out_hint = known
                 .iter()
                 .find(|o| o.runtime == current && o.signed_out)
@@ -2719,24 +2951,15 @@ impl Render for BotForm {
                     None => popup.into_any_element(),
                 })
             };
-            // 在哪台电脑干活: any free computer, one of the team's, or my own. Picking a
-            // computer (or 任意) replaces the old hand-typed labels. An AI member placed on
+            // 在哪台电脑干活: any free computer, one or more of the team's, or my own. Picking
+            // computers (or 任意) replaces the old hand-typed labels. An AI member placed on
             // somebody else's own computer stays there: that is theirs to change.
-            let picked = self.machine.clone();
+            let picked = self.machines_picked.clone();
             let me = super::my_id(&self.services);
             let view = PlaceView::of(&self.services, self.this_machine.as_deref(), me.as_deref());
-            let shown = machine_choice_text(picked.as_deref(), &self.machines, view);
-            let options = placement_options(picked.as_deref(), &self.machines, view);
-            let elsewhere =
-                pinned_elsewhere(picked.as_deref(), &self.machines, me.as_deref()).is_some();
             let services = self.services.clone();
-            let place_hint = placement_hint(picked.as_deref(), &self.machines, view, |id| {
-                services
-                    .provider
-                    .member(id)
-                    .map(|m| crate::ui::avatar::name_beside_avatar(&m.name).to_string())
-            });
             let form = cx.entity();
+            let (clear_form, toggle_form) = (form.clone(), form.clone());
             // 模型 and 思考强度: what the computers that can run it report.
             let model: gpui::AnyElement = if models.is_empty() {
                 NativeTextField::new("member-model", &self.model_input)
@@ -2819,34 +3042,26 @@ impl Render for BotForm {
                         })
                         .into_any_element()
                 });
-            let machine: gpui::AnyElement = if elsewhere {
-                // Somebody else's computer: a set value that cannot be changed
-                // here is the same select, disabled (2.8).
-                disabled_push(
-                    widgets::popup_fill("member-machine", shown, false, SheetWidth::List, cx),
-                    true,
-                    cx,
-                )
-                .into_any_element()
-            } else {
-                widgets::popup_fill("member-machine", shown, false, SheetWidth::List, cx)
-                    .dropdown_menu(move |menu, _, _| {
-                        let menu = widgets::form_menu(menu, SheetWidth::List);
-                        options.iter().fold(menu, |menu, (id, text)| {
-                            let (id, form) = (id.clone(), form.clone());
-                            menu.item(
-                                PopupMenuItem::new(text.clone())
-                                    .checked(id == picked)
-                                    .on_click(move |_, window, cx| {
-                                        form.update(cx, |f, cx| {
-                                            f.pick_machine(id.clone(), window, cx)
-                                        })
-                                    }),
-                            )
-                        })
-                    })
-                    .into_any_element()
-            };
+            let machine = machine_pool_picker(
+                "member-machine",
+                SheetWidth::List,
+                &picked,
+                &self.machines,
+                view,
+                move |id| {
+                    services
+                        .provider
+                        .member(id)
+                        .map(|m| crate::ui::avatar::name_beside_avatar(&m.name).to_string())
+                },
+                move |window, cx| {
+                    clear_form.update(cx, |f, cx| f.pick_machine(None, window, cx));
+                },
+                move |id, window, cx| {
+                    toggle_form.update(cx, |f, cx| f.toggle_machine(id, window, cx));
+                },
+                cx,
+            );
             let machines_loading = matches!(self.machines_load, MachinesLoad::Loading);
             let machines_failed = match &self.machines_load {
                 MachinesLoad::Failed(text) => {
@@ -2867,17 +3082,6 @@ impl Render for BotForm {
                     )
                 }
                 _ => None,
-            };
-            let machine: gpui::AnyElement = match place_hint {
-                Some(hint) => div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(tokens::space::S4)
-                    .child(machine)
-                    .child(widgets::quiet(hint, cx))
-                    .into_any_element(),
-                None => machine,
             };
             // No computer is connected, or the list did not load: the notice
             // or the Alert stands where the rows would be. A member being
@@ -3269,13 +3473,13 @@ mod tests {
             "a".to_string(),
             vec![signed("claude", "logged_in"), signed("codex", "logged_out")],
         );
-        let any = runtime_options(&all, None, &logins);
+        let any = runtime_options(&all, &[], &logins);
         assert_eq!(
             any.iter().map(RuntimeOption::text).collect::<Vec<_>>(),
             ["Claude Code", "Codex"],
             "codex is not known to be signed out on b"
         );
-        let on_a = runtime_options(&all, Some("a"), &logins);
+        let on_a = runtime_options(&all, &["a".into()], &logins);
         assert_eq!(
             on_a.iter().map(RuntimeOption::text).collect::<Vec<_>>(),
             [
@@ -3285,11 +3489,14 @@ mod tests {
         );
         assert_eq!(on_a[1].runtime, "codex");
         // The picked computer's own list: one only.
-        let on_b = runtime_options(&all, Some("b"), &logins);
+        let on_b = runtime_options(&all, &["b".into()], &logins);
         assert_eq!(on_b.len(), 1);
         assert_eq!(on_b[0].runtime, "codex");
+        // Both picked: same union as all when those are the only computers.
+        let both = runtime_options(&all, &["a".into(), "b".into()], &logins);
+        assert_eq!(both.len(), 2);
         // Nothing reported: nothing to pick from.
-        assert!(runtime_options(&[], None, &logins).is_empty());
+        assert!(runtime_options(&[], &[], &logins).is_empty());
     }
 
     #[test]
@@ -3301,7 +3508,7 @@ mod tests {
             clis: vec![cli("claude", &[], &[]), fast],
             ..Default::default()
         };
-        let list = runtime_options(&[m], None, &Default::default());
+        let list = runtime_options(&[m], &[], &Default::default());
         assert_eq!(
             list.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(),
             ["Claude Code · claude", "Claude Code · claude-fast"]
@@ -3335,14 +3542,14 @@ mod tests {
             ..Default::default()
         };
         let all = [a, b];
-        let (models, efforts) = cli_choices(&all, "codex", None);
+        let (models, efforts) = cli_choices(&all, "codex", &[]);
         assert_eq!(
             models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
             ["gpt-6-astra", "gpt-6-sol"]
         );
         assert_eq!(efforts, ["low", "max", "medium"]);
         // A picked computer narrows the list to its own.
-        let (only_b, _) = cli_choices(&all, "codex", Some("b"));
+        let (only_b, _) = cli_choices(&all, "codex", &["b".into()]);
         assert_eq!(only_b.len(), 2);
         assert!(!only_b[0].is_default);
         // No model picked: the default model's levels; a model without its own: the runtime's.
@@ -3351,9 +3558,9 @@ mod tests {
             effort_options(&models, &efforts, Some("gpt-6-sol")),
             ["medium"]
         );
-        let (claude, ce) = cli_choices(&all, "claude", None);
+        let (claude, ce) = cli_choices(&all, "claude", &[]);
         assert_eq!(effort_options(&claude, &ce, Some("opus")), ["low", "high"]);
-        assert!(cli_choices(&all, "acp", None).0.is_empty());
+        assert!(cli_choices(&all, "acp", &[]).0.is_empty());
     }
 
     #[test]
@@ -3559,19 +3766,23 @@ mod tests {
             solo: true,
         };
         assert_eq!(
-            machine_choice_text(None, &list, alone(Some("a"))),
+            machine_choice_text(&[], &list, alone(Some("a"))),
             "任意一台空闲电脑"
         );
         assert_eq!(
-            machine_choice_text(Some("a"), &list, alone(Some("a"))),
+            machine_choice_text(&["a".into()], &list, alone(Some("a"))),
             "macbook-pro（这台电脑）"
         );
         assert_eq!(
-            machine_choice_text(Some("b"), &list, alone(Some("a"))),
+            machine_choice_text(&["b".into()], &list, alone(Some("a"))),
             "mac-mini"
         );
         assert_eq!(
-            machine_choice_text(Some("gone"), &list, alone(None)),
+            machine_choice_text(&["a".into(), "b".into()], &list, alone(Some("a"))),
+            "macbook-pro 等 2 台"
+        );
+        assert_eq!(
+            machine_choice_text(&["gone".into()], &list, alone(None)),
             "已移除的电脑"
         );
     }
@@ -3596,35 +3807,40 @@ mod tests {
             me: Some("me"),
             solo: false,
         };
-        let options = placement_options(None, &list, team);
-        let texts: Vec<&str> = options.iter().map(|(_, t)| t.as_str()).collect();
+        let options = placement_options(&[], &list, team);
+        let texts: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
         assert_eq!(
             texts,
             ["任意一台团队的电脑", "主机（团队）", "MacBook（我的）"]
         );
-        assert!(pinned_elsewhere(Some("chen"), &list, Some("me")).is_some());
-        assert!(pinned_elsewhere(Some("mine"), &list, Some("me")).is_none());
+        assert!(pinned_elsewhere(&["chen".into()], &list, Some("me")).is_some());
+        assert!(pinned_elsewhere(&["mine".into()], &list, Some("me")).is_none());
         // 工作方式 is locked on someone else's computer, and until the computers are known.
-        assert!(placement_locked(Some("chen"), &list, true, Some("me")));
-        assert!(!placement_locked(Some("mine"), &list, true, Some("me")));
-        assert!(placement_locked(Some("mine"), &[], false, Some("me")));
-        assert!(!placement_locked(None, &[], false, Some("me")));
+        assert!(placement_locked(&["chen".into()], &list, true, Some("me")));
+        assert!(!placement_locked(&["mine".into()], &list, true, Some("me")));
+        assert!(placement_locked(&["mine".into()], &[], false, Some("me")));
+        assert!(!placement_locked(&[], &[], false, Some("me")));
         let person = |id: &str| (id == "chen").then(|| "陈晨".to_string());
         assert_eq!(
-            placement_hint(Some("mine"), &list, team, person).as_deref(),
+            placement_hint(&["mine".into()], &list, team, person).as_deref(),
             Some(s::BOT_PLACE_MINE_HINT)
         );
         assert_eq!(
-            placement_hint(Some("chen"), &list, team, person).as_deref(),
+            placement_hint(&["chen".into()], &list, team, person).as_deref(),
             Some("这位成员在陈晨的电脑上，只做陈晨交代的事。只有陈晨能换电脑。")
         );
-        assert_eq!(placement_hint(Some("t"), &list, team, person), None);
+        assert_eq!(placement_hint(&["t".into()], &list, team, person), None);
+        // Multiple computers explain request routing, and note if mine is included.
+        let multi_hint = placement_hint(&["t".into(), "mine".into()], &list, team, person)
+            .expect("multi-computer hint");
+        assert!(multi_hint.contains("主机、MacBook"));
+        assert!(multi_hint.contains(s::BOT_PLACE_MINE_MULTI_HINT));
         // One person alone: nothing about whose.
         let alone = PlaceView { solo: true, ..team };
-        let options = placement_options(None, &list, alone);
-        assert_eq!(options[0].1, s::RUNNER_MACHINE_ANY);
-        assert_eq!(options[2].1, "MacBook");
-        assert_eq!(placement_hint(Some("mine"), &list, alone, person), None);
+        let options = placement_options(&[], &list, alone);
+        assert_eq!(options[0].label, s::RUNNER_MACHINE_ANY);
+        assert_eq!(options[2].label, "MacBook");
+        assert_eq!(placement_hint(&["mine".into()], &list, alone, person), None);
     }
 
     #[test]
@@ -3637,6 +3853,22 @@ mod tests {
         };
         let e = bot_edit("Jojo", None, Some(&before), "Jojo", "", Some(&after));
         assert_eq!(e.runner, Some(RunnerChange::Set(after)));
+    }
+
+    #[test]
+    fn picking_multiple_computers_is_a_runner_change() {
+        let before = rs("claude", &[], Some("m1"));
+        let mut after = before.clone();
+        after.set_selected_machines(vec!["m1".into(), "m2".into()]);
+        let e = bot_edit("Jojo", None, Some(&before), "Jojo", "", Some(&after));
+        assert_eq!(
+            e.runner,
+            Some(RunnerChange::Set(RunnerSetup {
+                machine_id: None,
+                machine_ids: vec!["m1".into(), "m2".into()],
+                ..before.clone()
+            }))
+        );
     }
 
     #[test]

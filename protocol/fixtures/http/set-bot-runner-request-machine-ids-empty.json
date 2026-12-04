@@ -1,0 +1,9 @@
+{
+  "kind": "SetBotRunnerRequest",
+  "valid": true,
+  "description": "empty array clears the pool",
+  "value": {
+    "runtime": "claude",
+    "machineIds": []
+  }
+}
