@@ -144,11 +144,13 @@ pub fn share(part: u64, whole: u64) -> f32 {
     }
 }
 
-/// A runtime's name as people know it: "Claude Code", "Codex", else the configured name.
+/// A runtime's name as people know it: "Claude Code", "Codex", "Antigravity", else the
+/// configured name.
 pub fn cli_name(kind: &str, runtime: &str) -> String {
     match kind {
         "claude" => "Claude Code".into(),
         "codex" => "Codex".into(),
+        "antigravity" => "Antigravity".into(),
         _ => runtime.to_string(),
     }
 }
@@ -157,7 +159,7 @@ pub fn cli_name(kind: &str, runtime: &str) -> String {
 /// name when it is not the kind's (`Codex（codexout）`), so two entries of one CLI differ.
 pub fn cli_entry_name(kind: &str, runtime: &str) -> String {
     let cli = cli_name(kind, runtime);
-    if matches!(kind, "claude" | "codex") && runtime != kind {
+    if matches!(kind, "claude" | "codex" | "antigravity") && runtime != kind {
         fill(m::CLI_ENTRY, &[("cli", &cli), ("entry", runtime)])
     } else {
         cli
@@ -760,6 +762,11 @@ mod tests {
         assert_eq!(cli_entry_name("codex", "codex"), "Codex");
         assert_eq!(cli_entry_name("codex", "codexout"), "Codex（codexout）");
         assert_eq!(cli_entry_name("claude", "claude"), "Claude Code");
+        assert_eq!(cli_entry_name("antigravity", "antigravity"), "Antigravity");
+        assert_eq!(
+            cli_entry_name("antigravity", "agy-fast"),
+            "Antigravity（agy-fast）"
+        );
         assert_eq!(cli_entry_name("acp", "gemini"), "gemini");
     }
     use chat_core::proto::monitor::{

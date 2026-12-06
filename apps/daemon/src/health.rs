@@ -290,10 +290,10 @@ async fn discover_cli(name: &str, rt: &RuntimeConfig) -> CliInfo {
 }
 
 /// Runtime kinds whose runs continue `run.assign.resumeSessionId` without asking the CLI: Claude
-/// Code (`--resume`) and Codex (`thread/resume`). An ACP agent is asked
-/// ([`crate::runtime::acp::probe_load_session`]); the PTY never continues.
+/// Code (`--resume`), Codex (`thread/resume`) and Antigravity (`--conversation`). An ACP agent
+/// is asked ([`crate::runtime::acp::probe_load_session`]); the PTY never continues.
 pub fn resumes(kind: &str) -> bool {
-    matches!(kind, "claude" | "codex")
+    matches!(kind, "claude" | "codex" | "antigravity")
 }
 
 /// Whether an ACP agent loads sessions, asked once per program, args, env and version: every

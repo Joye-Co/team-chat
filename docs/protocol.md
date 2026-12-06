@@ -2447,7 +2447,7 @@ picks who answers them and pays with the team's own API key, in 设置 › 通�
 deployment is one team, so there is one config.
 
 ```ts
-AiProvider = "anthropic" | "deepseek" | "openai-compatible"   // open: Rust reads unknown as Unknown
+AiProvider = "anthropic" | "deepseek" | "gemini" | "openai-compatible"   // open: Rust reads unknown as Unknown
 AiServiceConfig = { provider: AiProvider | null,   // null = not set up
                     model: string,                 // "" when not set up, <= 128
                     baseUrl: string | null,        // openai-compatible only; https, <= 256
@@ -2477,11 +2477,11 @@ Rules:
 - `PUT` without `apiKey` keeps the saved key only when the provider is the saved one; otherwise
   it is `invalid`. The first `PUT` needs `apiKey`. `test` without `apiKey` uses the saved key
   under the same rule.
-- Calls: `anthropic` through the Messages API; `deepseek` (`https://api.deepseek.com`) and
+- Calls: `anthropic` through the Messages API; `gemini` through `POST https://generativelanguage.googleapis.com/v1beta/models/<model>:generateContent` with `x-goog-api-key: <key>`; `deepseek` (`https://api.deepseek.com`) and
   `openai-compatible` (`baseUrl`) through `POST <base>/chat/completions` with
   `Authorization: Bearer <key>`. A provider error (status, message) is `ok: false` in `test`,
   never an HTTP error of ours. Each call times out after 20 s (a forced tool call after 30 s).
-- Suggested models: `deepseek-chat` for DeepSeek, `claude-haiku-5-5` for Anthropic.
+- Suggested models: `deepseek-chat` for DeepSeek, `gemini-4-hydrogen` for Google Gemini, `claude-haiku-5-5` for Anthropic.
 - Usable additions (switches, health, the status flag, the two checks of `test`, tokens on
   用量): see "AI 服务: switches, health and usage" under Usable extensions.
 - Not set up: a topic keeps its first line as its title.

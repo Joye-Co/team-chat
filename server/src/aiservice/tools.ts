@@ -7,13 +7,16 @@ import type Anthropic from "@anthropic-ai/sdk";
 import {
   type CallOptions,
   type CallUsage,
+  type GeminiResponse,
   type ModelConfig,
   anthropicClient,
   anthropicFailure,
   anthropicUsage,
   cachedSystem,
   completionUsage,
+  geminiUsage,
   postCompletions,
+  postGemini,
   short,
 } from "./providers";
 import { withRetry } from "./retry";
@@ -105,8 +108,39 @@ async function completionsTool(cfg: ModelConfig, req: ToolRequest, opts: CallOpt
   return usage ? { ok: true, input: parsed, usage } : { ok: true, input: parsed };
 }
 
+async function geminiTool(cfg: ModelConfig, req: ToolRequest, opts: CallOptions): Promise<ToolResult> {
+  const res = await postGemini<GeminiResponse>(
+    cfg,
+    {
+      systemInstruction: { parts: [{ text: req.system }] },
+      contents: [{ role: "user", parts: [{ text: req.prompt }] }],
+      tools: [{ functionDeclarations: [{ name: req.tool.name, description: req.tool.description, parametersJsonSchema: req.tool.schema }] }],
+      toolConfig: { functionCallingConfig: { mode: "ANY", allowedFunctionNames: [req.tool.name] } },
+      generationConfig: { maxOutputTokens: req.maxTokens },
+    },
+    TIMEOUT_MS,
+    opts,
+  );
+  if (!res.ok) return res;
+  const usage = geminiUsage(res.body?.usageMetadata);
+  const blocked = res.body?.promptFeedback?.blockReason;
+  if (blocked) return { ok: false, error: short(`blocked: ${blocked}`) };
+  const parts = res.body?.candidates?.[0]?.content?.parts ?? [];
+  const call = parts.find((p) => p.functionCall?.name === req.tool.name)?.functionCall;
+  if (call && call.args !== undefined) return usage ? { ok: true, input: call.args, usage } : { ok: true, input: call.args };
+  const text = parts.filter((p) => !p.thought && typeof p.text === "string").map((p) => p.text as string).join("");
+  const parsed = jsonIn(text);
+  if (parsed === undefined) return { ok: false, error: short(`no tool call: ${res.text}`) };
+  return usage ? { ok: true, input: parsed, usage } : { ok: true, input: parsed };
+}
+
 export async function callTool(cfg: ModelConfig, req: ToolRequest, opts: CallOptions = {}): Promise<ToolResult> {
-  const result = cfg.provider === "anthropic" ? await anthropicTool(cfg, req, opts) : await completionsTool(cfg, req, opts);
+  const result =
+    cfg.provider === "anthropic"
+      ? await anthropicTool(cfg, req, opts)
+      : cfg.provider === "gemini"
+        ? await geminiTool(cfg, req, opts)
+        : await completionsTool(cfg, req, opts);
   await opts.track?.(result.ok ? { ok: true, ...(result.usage ? { usage: result.usage } : {}) } : result);
   return result;
 }

@@ -182,7 +182,7 @@ pub fn takeover_url_problem(url: &str) -> Option<&'static str> {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeConfig {
-    /// "codex" | "claude" | "acp" | "pty"
+    /// "codex" | "claude" | "antigravity" | "acp" | "pty"
     pub kind: String,
     #[serde(default)]
     pub command: Option<String>,
@@ -229,6 +229,7 @@ impl RuntimeConfig {
             .unwrap_or_else(|| match self.kind.as_str() {
                 "codex" => "codex".into(),
                 "claude" => "claude".into(),
+                "antigravity" => "agy".into(),
                 _ => String::new(),
             })
     }
@@ -336,8 +337,12 @@ impl Config {
             vm.homes = expand(&vm.homes);
         }
         if c.runtimes.is_empty() {
-            for kind in ["codex", "claude"] {
-                if crate::health::which(kind).is_some() {
+            for (kind, cmd) in [
+                ("codex", "codex"),
+                ("claude", "claude"),
+                ("antigravity", "agy"),
+            ] {
+                if crate::health::which(cmd).is_some() {
                     c.runtimes.insert(
                         kind.into(),
                         RuntimeConfig {
@@ -396,7 +401,10 @@ impl Config {
             }
         }
         for (name, rt) in &self.runtimes {
-            if !matches!(rt.kind.as_str(), "codex" | "claude" | "acp" | "pty") {
+            if !matches!(
+                rt.kind.as_str(),
+                "codex" | "claude" | "antigravity" | "acp" | "pty"
+            ) {
                 out.push(format!("runtime {name}: unknown kind {}", rt.kind));
             }
             if rt.command().is_empty() {
@@ -416,7 +424,7 @@ impl Config {
             out.push(p.into());
         }
         if self.runtimes.is_empty() {
-            out.push("no runtimes: install codex or claude, or add [runtimes.*]".into());
+            out.push("no runtimes: install codex, claude or agy, or add [runtimes.*]".into());
         }
         if let Some(vm) = &self.vm {
             if !cfg!(target_os = "linux") {
@@ -487,6 +495,9 @@ kind = "codex"
 
 [runtimes.claude]
 kind = "claude"
+
+# [runtimes.antigravity]
+# kind = "antigravity"              # uses `agy` from PATH by default
 
 # [runtimes.gemini]
 # kind = "acp"

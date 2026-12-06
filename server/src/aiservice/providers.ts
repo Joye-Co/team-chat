@@ -1,13 +1,15 @@
-// One model call to the team's provider: Anthropic through the Messages API (SDK), DeepSeek and
-// OpenAI-compatible providers through `POST <base>/chat/completions`. Never throws for a
-// provider error: it comes back as `{ ok: false, error }` with the provider's status and message.
-// Both paths share one retry policy (retry.ts) and report the tokens they used; with `track` the
-// call is recorded under its use (uses.ts: health, the failing alert and 用量).
+// One model call to the team's provider: Anthropic through the Messages API (SDK), Google Gemini
+// through `POST .../models/<model>:generateContent`, and DeepSeek / OpenAI-compatible providers
+// through `POST <base>/chat/completions`. Never throws for a provider error: it comes back as
+// `{ ok: false, error }` with the provider's status and message. Both paths share one retry policy
+// (retry.ts) and report the tokens they used; with `track` the call is recorded under its use
+// (uses.ts: health, the failing alert and 用量).
 import Anthropic from "@anthropic-ai/sdk";
 import type { AiProvider } from "@chat/protocol";
 import { type Attempt, type Sleep, retryAfterMs, retryable, withRetry } from "./retry";
 
 export const DEEPSEEK_BASE_URL = "https://api.deepseek.com";
+export const GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
 const TIMEOUT_MS = 20_000;
 const MAX_ERROR = 500;
 
@@ -63,6 +65,11 @@ export function short(text: string): string {
 export function completionsUrl(provider: AiProvider, baseUrl: string | null): string {
   const root = (provider === "deepseek" ? DEEPSEEK_BASE_URL : (baseUrl ?? "")).replace(/\/+$/, "");
   return root.endsWith("/chat/completions") ? root : `${root}/chat/completions`;
+}
+
+/** The Gemini REST `:generateContent` URL for `model`. */
+export function geminiUrl(model: string): string {
+  return `${GEMINI_BASE_URL}/models/${encodeURIComponent(model)}:generateContent`;
 }
 
 /** Claude models that take `output_config.effort` (Opus 4.5+, Sonnet 4.6+, every 5.x model). */
@@ -213,9 +220,102 @@ async function callCompletions(cfg: ModelConfig, req: ModelRequest, opts: CallOp
 }
 
 export async function callModel(cfg: ModelConfig, req: ModelRequest, opts: CallOptions = {}): Promise<ModelResult> {
-  const result = cfg.provider === "anthropic" ? await callAnthropic(cfg, req, opts) : await callCompletions(cfg, req, opts);
+  const result =
+    cfg.provider === "anthropic"
+      ? await callAnthropic(cfg, req, opts)
+      : cfg.provider === "gemini"
+        ? await callGemini(cfg, req, opts)
+        : await callCompletions(cfg, req, opts);
   await opts.track?.(result.ok ? { ok: true, ...(result.usage ? { usage: result.usage } : {}) } : result);
   return result;
+}
+
+export type GeminiPart = { text?: string; thought?: boolean; functionCall?: { name?: string; args?: unknown } };
+export type GeminiUsage = {
+  promptTokenCount?: number;
+  candidatesTokenCount?: number;
+  cachedContentTokenCount?: number;
+  thoughtsTokenCount?: number;
+};
+export type GeminiResponse = {
+  candidates?: { content?: { parts?: GeminiPart[] }; finishReason?: string }[];
+  promptFeedback?: { blockReason?: string };
+  usageMetadata?: GeminiUsage;
+};
+
+/** Tokens of a Gemini answer; cached input is counted apart, and thinking counts under output. */
+export function geminiUsage(u: GeminiUsage | undefined): CallUsage | undefined {
+  if (!u) return undefined;
+  const cached = u.cachedContentTokenCount ?? 0;
+  return {
+    inputTokens: Math.max(0, (u.promptTokenCount ?? 0) - cached),
+    outputTokens: (u.candidatesTokenCount ?? 0) + (u.thoughtsTokenCount ?? 0),
+    ...(cached > 0 ? { cacheReadTokens: cached } : {}),
+  };
+}
+
+/** One Gemini `:generateContent` POST under the retry policy. */
+export async function postGemini<B>(
+  cfg: ModelConfig,
+  payload: Record<string, unknown>,
+  timeout: number,
+  opts: CallOptions,
+): Promise<{ ok: true; body: B | null; text: string } | { ok: false; error: string }> {
+  const doFetch = opts.fetch ?? fetch;
+  type R = { ok: true; body: B | null; text: string } | { ok: false; error: string };
+  return withRetry<R>(async () => {
+    let res: Response;
+    try {
+      res = await doFetch(geminiUrl(cfg.model), {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-goog-api-key": cfg.apiKey },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(opts.timeoutMs ?? timeout),
+      });
+    } catch (err) {
+      return { result: { ok: false, error: short(String((err as Error)?.message ?? err)) }, retry: true };
+    }
+    const text = await res.text();
+    let body: (B & { error?: { message?: string } | string }) | null = null;
+    try {
+      body = JSON.parse(text) as B & { error?: { message?: string } | string };
+    } catch {
+      // not JSON
+    }
+    if (!res.ok) {
+      const e = body?.error;
+      const message = typeof e === "string" ? e : (e?.message ?? text);
+      const after = retryAfterMs(res.headers.get("retry-after"));
+      return { result: { ok: false, error: short(`${res.status} ${message || res.statusText}`) }, retry: retryable(res.status), ...(after !== undefined ? { afterMs: after } : {}) };
+    }
+    return { result: { ok: true, body, text }, retry: false };
+  }, opts.sleep, opts.retries);
+}
+
+const GEMINI_BLOCKED = new Set(["SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII"]);
+
+async function callGemini(cfg: ModelConfig, req: ModelRequest, opts: CallOptions): Promise<ModelResult> {
+  const res = await postGemini<GeminiResponse>(
+    cfg,
+    {
+      systemInstruction: { parts: [{ text: req.system }] },
+      contents: [{ role: "user", parts: [{ text: req.prompt }] }],
+      generationConfig: { maxOutputTokens: req.maxTokens },
+    },
+    TIMEOUT_MS,
+    opts,
+  );
+  if (!res.ok) return res;
+  const blocked = res.body?.promptFeedback?.blockReason;
+  if (blocked) return { ok: false, error: short(`blocked: ${blocked}`) };
+  const cand = res.body?.candidates?.[0];
+  if (cand?.finishReason && GEMINI_BLOCKED.has(cand.finishReason)) return { ok: false, error: short(`refusal: ${cand.finishReason}`) };
+  const parts = cand?.content?.parts;
+  if (!Array.isArray(parts)) return { ok: false, error: short(`unexpected response: ${res.text}`) };
+  const textParts = parts.filter((p) => !p.thought && typeof p.text === "string").map((p) => p.text as string);
+  if (textParts.length === 0) return { ok: false, error: short(`unexpected response: ${res.text}`) };
+  const usage = geminiUsage(res.body?.usageMetadata);
+  return usage ? { ok: true, text: textParts.join(""), usage } : { ok: true, text: textParts.join("") };
 }
 
 /** 测试连接: the smallest call that proves the key, model and URL work. */

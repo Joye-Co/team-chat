@@ -69,6 +69,7 @@ fn runtimes(machines: &[MachineInfo]) -> Vec<String> {
         (
             !matches!(r.as_str(), "claude"),
             !matches!(r.as_str(), "codex"),
+            !matches!(r.as_str(), "antigravity"),
             r.clone(),
         )
     });
@@ -398,8 +399,8 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            runtimes(&[m(&["acp", "codex"]), m(&["claude", "codex"])]),
-            vec!["claude", "codex", "acp"]
+            runtimes(&[m(&["acp", "codex"]), m(&["claude", "antigravity", "codex"])]),
+            vec!["claude", "codex", "antigravity", "acp"]
         );
     }
 

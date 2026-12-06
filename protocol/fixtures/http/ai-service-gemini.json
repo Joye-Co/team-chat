@@ -1,0 +1,13 @@
+{
+  "kind": "AiServiceConfig",
+  "valid": true,
+  "description": "Google Gemini",
+  "value": {
+    "provider": "gemini",
+    "model": "gemini-4-hydrogen",
+    "baseUrl": null,
+    "keySet": true,
+    "keyHint": "a1b2",
+    "updatedAt": 1762128000000
+  }
+}

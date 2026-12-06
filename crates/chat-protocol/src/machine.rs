@@ -167,7 +167,7 @@ pub struct MachineInfo {
 pub struct CliInfo {
     /// Runtime name as configured on the machine; `run.assign.runtime` names one of these.
     pub runtime: String,
-    /// "codex" | "claude" | "acp" | "pty"
+    /// "codex" | "claude" | "antigravity" | "acp" | "pty"
     pub kind: String,
     pub command: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

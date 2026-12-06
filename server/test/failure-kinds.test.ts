@@ -95,6 +95,8 @@ describe("failure kinds: pure rules", () => {
     expect(cliEntryName("codex", "codex")).toBe("Codex");
     expect(cliEntryName("codex", "codexout")).toBe("Codex（codexout）");
     expect(cliEntryName("claude", "claude")).toBe("Claude Code");
+    expect(cliEntryName("antigravity", "antigravity")).toBe("Antigravity");
+    expect(cliEntryName("antigravity", "agy-fast")).toBe("Antigravity（agy-fast）");
     expect(cliEntryName("acp", "gemini")).toBe("gemini");
     expect(cliEntryName(undefined, "codexout")).toBe("codexout");
   });

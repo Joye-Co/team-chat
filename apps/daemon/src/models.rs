@@ -80,6 +80,7 @@ pub async fn discover(rt: &RuntimeConfig, program: Option<&Path>) -> Found {
             Found::from_models(codex_models(p, rt).await.unwrap_or_default())
         }
         Some(p) if rt.kind == "claude" => claude(p, rt).await,
+        Some(p) if rt.kind == "antigravity" => antigravity(p, rt).await,
         _ => Found::default(),
     };
     sanitize(apply_config(found, rt))
@@ -534,6 +535,57 @@ async fn claude(program: &Path, rt: &RuntimeConfig) -> Found {
     }
 }
 
+/// Parses `agy models` stdout (`<slug>\t<display name>` or `<slug>  <display name>`).
+/// Each slug already encodes its reasoning effort, so `efforts` is left unset.
+pub fn parse_antigravity_models(stdout: &str) -> Vec<CliModel> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let (id, name) = if let Some((l, r)) = trimmed.split_once('\t') {
+                (l.trim(), r.trim())
+            } else if let Some(pos) = trimmed.find(char::is_whitespace) {
+                (&trimmed[..pos], trimmed[pos..].trim())
+            } else {
+                (trimmed, "")
+            };
+            if id.is_empty() {
+                return None;
+            }
+            Some(CliModel {
+                id: id.to_string(),
+                name: (!name.is_empty()).then(|| name.to_string()),
+                efforts: None,
+                default_effort: None,
+                is_default: None,
+            })
+        })
+        .collect()
+}
+
+async fn antigravity(program: &Path, rt: &RuntimeConfig) -> Found {
+    let mut cmd = crate::health::command(program);
+    cmd.arg("models")
+        .envs(&rt.env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let models = match tokio::time::timeout(LIMIT, crate::health::output(&mut cmd)).await {
+        Ok(Ok(o)) if o.status.success() => {
+            parse_antigravity_models(&String::from_utf8_lossy(&o.stdout))
+        }
+        _ => vec![],
+    };
+    Found {
+        models: (!models.is_empty()).then_some(models),
+        efforts: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -869,5 +921,21 @@ mod tests {
             ..cli
         };
         assert!(!accepts_effort(Some(&odd), "--max"));
+    }
+
+    #[test]
+    fn antigravity_models_parse_tsv_and_keep_display_names() {
+        let out = "\
+gemini-4-neon-high\tGemini 4 Neon (High)\n\
+gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n\
+\n\
+claude-opus-5-5-medium   Claude Opus 5.5 (Medium)\n";
+        let list = parse_antigravity_models(out);
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].id, "gemini-4-neon-high");
+        assert_eq!(list[0].name.as_deref(), Some("Gemini 4 Neon (High)"));
+        assert_eq!(list[0].efforts, None);
+        assert_eq!(list[2].id, "claude-opus-5-5-medium");
+        assert_eq!(list[2].name.as_deref(), Some("Claude Opus 5.5 (Medium)"));
     }
 }

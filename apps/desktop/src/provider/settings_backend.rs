@@ -152,6 +152,7 @@ pub(super) fn defaults_request(d: &ApprovalDefaults) -> UpdateApprovalPolicyRequ
 pub(super) fn ai_from(c: &proto::AiServiceConfig) -> AiServiceSettings {
     let provider = c.provider.and_then(|p| match p {
         proto::AiProvider::Deepseek => Some(AiProviderKind::Deepseek),
+        proto::AiProvider::Gemini => Some(AiProviderKind::Gemini),
         proto::AiProvider::Anthropic => Some(AiProviderKind::Anthropic),
         proto::AiProvider::OpenaiCompatible => Some(AiProviderKind::OpenaiCompatible),
         // A provider this version does not know reads as not set up; saving replaces it.
@@ -176,6 +177,7 @@ pub(super) fn ai_request(d: &AiServiceDraft) -> proto::UpdateAiServiceRequest {
     proto::UpdateAiServiceRequest {
         provider: match d.provider {
             AiProviderKind::Deepseek => proto::AiProvider::Deepseek,
+            AiProviderKind::Gemini => proto::AiProvider::Gemini,
             AiProviderKind::Anthropic => proto::AiProvider::Anthropic,
             AiProviderKind::OpenaiCompatible => proto::AiProvider::OpenaiCompatible,
         },
@@ -480,11 +482,29 @@ mod tests {
         );
         let spaced = AiServiceDraft {
             api_key: Some("sk test 0000".into()),
-            ..keep
+            ..keep.clone()
         };
         assert_eq!(
             spaced.check(&s),
             Err(crate::data::AiDraftProblem::KeyInvalid)
+        );
+        let gemini = AiServiceDraft {
+            provider: AiProviderKind::Gemini,
+            model: "gemini-4-hydrogen".into(),
+            base_url: None,
+            api_key: Some("AIzaSyTest0000".into()),
+        };
+        assert_eq!(ai_request(&gemini).provider, proto::AiProvider::Gemini);
+        assert_eq!(
+            ai_from(&proto::AiServiceConfig {
+                provider: Some(proto::AiProvider::Gemini),
+                model: "gemini-4-hydrogen".into(),
+                key_set: true,
+                key_hint: Some("0000".into()),
+                ..Default::default()
+            })
+            .provider,
+            Some(AiProviderKind::Gemini)
         );
     }
 

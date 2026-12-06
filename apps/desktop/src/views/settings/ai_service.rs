@@ -58,6 +58,7 @@ impl AiAction {
 pub fn provider_label(p: AiProviderKind) -> &'static str {
     match p {
         AiProviderKind::Deepseek => s::AI_PROVIDER_DEEPSEEK,
+        AiProviderKind::Gemini => s::AI_PROVIDER_GEMINI,
         AiProviderKind::Anthropic => s::AI_PROVIDER_ANTHROPIC,
         AiProviderKind::OpenaiCompatible => s::AI_PROVIDER_COMPATIBLE,
     }

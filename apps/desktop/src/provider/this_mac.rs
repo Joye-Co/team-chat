@@ -442,23 +442,27 @@ pub(super) fn local_clis() -> Vec<String> {
 /// [`local_clis`] in `path` (`;` between folders on Windows, where a program has an extension).
 fn found_in(path: &str, windows: bool, exists: impl Fn(&Path) -> bool) -> Vec<String> {
     let sep = if windows { ';' } else { ':' };
-    ["claude", "codex"]
-        .into_iter()
-        .filter(|cmd| {
-            let names: Vec<String> = if windows {
-                [".exe", ".cmd", ".bat", ".com"]
-                    .iter()
-                    .map(|ext| format!("{cmd}{ext}"))
-                    .collect()
-            } else {
-                vec![cmd.to_string()]
-            };
-            path.split(sep)
-                .filter(|d| !d.trim().is_empty())
-                .any(|d| names.iter().any(|n| exists(&Path::new(d.trim()).join(n))))
-        })
-        .map(str::to_string)
-        .collect()
+    [
+        ("claude", "claude"),
+        ("codex", "codex"),
+        ("antigravity", "agy"),
+    ]
+    .into_iter()
+    .filter(|(_, cmd)| {
+        let names: Vec<String> = if windows {
+            [".exe", ".cmd", ".bat", ".com"]
+                .iter()
+                .map(|ext| format!("{cmd}{ext}"))
+                .collect()
+        } else {
+            vec![cmd.to_string()]
+        };
+        path.split(sep)
+            .filter(|d| !d.trim().is_empty())
+            .any(|d| names.iter().any(|n| exists(&Path::new(d.trim()).join(n))))
+    })
+    .map(|(kind, _)| kind.to_string())
+    .collect()
 }
 
 /// The machine id in this Mac's daemon config (`machine_id = "…"`), if it has one.
@@ -861,12 +865,13 @@ mod tests {
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(bin.join("claude"), "x").unwrap();
+        std::fs::write(bin.join("agy"), "x").unwrap();
         std::fs::write(bin.join("codex.cmd"), "x").unwrap();
         let is_file = |p: &Path| p.is_file();
         // A folder of Windows has a drive letter and a colon: only a Unix path splits on ':'.
         if !cfg!(windows) {
             let unix = format!("/nowhere:{}", bin.display());
-            assert_eq!(found_in(&unix, false, is_file), ["claude"]);
+            assert_eq!(found_in(&unix, false, is_file), ["claude", "antigravity"]);
         }
         let win = format!("C:\\nowhere; {}", bin.display());
         assert_eq!(found_in(&win, true, is_file), ["codex"]);

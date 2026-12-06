@@ -141,6 +141,9 @@ kind = "claude"
 
 [runtimes.codex]
 kind = "codex"
+
+# [runtimes.antigravity]
+# kind = "antigravity"
 EOF
 }
 

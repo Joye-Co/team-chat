@@ -41128,6 +41128,7 @@
                 "enum": [
                   "codex",
                   "claude",
+                  "antigravity",
                   "acp",
                   "pty"
                 ]
@@ -41449,6 +41450,7 @@
                     "enum": [
                       "codex",
                       "claude",
+                      "antigravity",
                       "acp",
                       "pty"
                     ]
@@ -41751,6 +41753,7 @@
                   "enum": [
                     "codex",
                     "claude",
+                    "antigravity",
                     "acp",
                     "pty"
                   ]
@@ -43626,6 +43629,7 @@
                     "enum": [
                       "codex",
                       "claude",
+                      "antigravity",
                       "acp",
                       "pty"
                     ]
@@ -66367,6 +66371,7 @@
               "enum": [
                 "anthropic",
                 "deepseek",
+                "gemini",
                 "openai-compatible"
               ]
             },
@@ -66642,6 +66647,7 @@
           "enum": [
             "anthropic",
             "deepseek",
+            "gemini",
             "openai-compatible"
           ]
         },
@@ -66683,6 +66689,7 @@
           "enum": [
             "anthropic",
             "deepseek",
+            "gemini",
             "openai-compatible"
           ]
         },

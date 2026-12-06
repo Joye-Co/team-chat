@@ -1,0 +1,9 @@
+{
+  "kind": "UpdateAiServiceRequest",
+  "valid": true,
+  "value": {
+    "provider": "gemini",
+    "model": "gemini-4-hydrogen",
+    "apiKey": "AIzaSyTest0000"
+  }
+}

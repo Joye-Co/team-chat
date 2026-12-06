@@ -139,6 +139,7 @@ impl State {
 fn api_key_name(kind: &str) -> &'static str {
     match kind {
         "codex" => "OPENAI_API_KEY",
+        "antigravity" => "GEMINI_API_KEY",
         _ => "ANTHROPIC_API_KEY",
     }
 }
@@ -1484,6 +1485,7 @@ mod tests {
         assert!(!super::valid_key_name(""));
         assert_eq!(super::api_key_name("codex"), "OPENAI_API_KEY");
         assert_eq!(super::api_key_name("claude"), "ANTHROPIC_API_KEY");
+        assert_eq!(super::api_key_name("antigravity"), "GEMINI_API_KEY");
     }
 
     #[test]

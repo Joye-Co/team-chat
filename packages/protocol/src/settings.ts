@@ -240,7 +240,7 @@ export type UpdateApprovalPolicyRequest = z.infer<typeof UpdateApprovalPolicyReq
 // ---------------------------------------------------------------------------
 
 /** Who answers the server's own model calls (AI 话题标题). Open: Rust reads an unknown one as `Unknown`. */
-export const AiProvider = z.enum(["anthropic", "deepseek", "openai-compatible"]);
+export const AiProvider = z.enum(["anthropic", "deepseek", "gemini", "openai-compatible"]);
 export type AiProvider = z.infer<typeof AiProvider>;
 
 /** Printable ASCII without spaces. */
@@ -385,6 +385,7 @@ export type AiServiceTestResult = z.infer<typeof AiServiceTestResult>;
 export const DEFAULT_AI_MODELS: Record<AiProvider, string> = {
   anthropic: "claude-haiku-5-5",
   deepseek: "deepseek-chat",
+  gemini: "gemini-4-hydrogen",
   "openai-compatible": "",
 };
 
