@@ -673,6 +673,7 @@ pub fn api_key_name(kind: &str) -> Option<&'static str> {
     match kind {
         "claude" => Some("ANTHROPIC_API_KEY"),
         "codex" => Some("OPENAI_API_KEY"),
+        "antigravity" => Some("GEMINI_API_KEY"),
         _ => None,
     }
 }
@@ -1008,6 +1009,7 @@ mod tests {
         confirm_worked(&mut l, true);
         assert_eq!(l.state, login_state::LOGGED_OUT);
         assert_eq!(api_key_name("codex"), Some("OPENAI_API_KEY"));
+        assert_eq!(api_key_name("antigravity"), Some("GEMINI_API_KEY"));
         assert_eq!(api_key_name("acp"), None);
     }
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 // Replays front desk cases on a model and prints accuracy, confusion, latency and tokens (M6).
 //
-// Usage: bun scripts/replay-frontdesk.ts --cases <file.jsonl> --provider anthropic|deepseek|openai-compatible
+// Usage: bun scripts/replay-frontdesk.ts --cases <file.jsonl> --provider anthropic|deepseek|gemini|openai-compatible
 //          --model <id> --key-file <path> [--base-url <url>] [--json]
 // Cases: one JSON per line { id?, system, prompt, expect: reply|dispatch|ask|skip }. Export real
 // ones with GET /v1/bots/:id/decisions/export and fix `expect` by hand; keep them out of this

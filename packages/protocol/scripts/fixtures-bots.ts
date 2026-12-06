@@ -289,7 +289,8 @@ export function addBotsFixtures({ ok, bad, T0, ID, base }: BotsCtx) {
     efforts: ["low", "medium", "high", "xhigh", "max"],
   };
   const claudeCli = { runtime: "claude", kind: "claude", command: "claude", available: true, models: [{ id: "fable" }, { id: "opus", isDefault: true }, { id: "sonnet" }, { id: "haiku" }], efforts: ["low", "medium", "high", "xhigh", "max"] };
-  ok("entities/machine-models.json", "Machine", { ...machine, features: ["effort"], clis: [codexCli, claudeCli] }, "CLIs report models and efforts");
+  const antigravityCli = { runtime: "antigravity", kind: "antigravity", command: "agy", version: "1.5.12", available: true, models: [{ id: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" }], gates: true, resume: true, aside: false };
+  ok("entities/machine-models.json", "Machine", { ...machine, features: ["effort"], clis: [codexCli, claudeCli, antigravityCli] }, "CLIs report models and efforts");
   ok("http/set-bot-runner-request-effort.json", "SetBotRunnerRequest", { runtime: "claude", model: "opus", effort: "high" });
   ok("http/set-bot-runner-request-effort-clear.json", "SetBotRunnerRequest", { runtime: "claude", effort: null }, "null clears the effort");
   bad("http/set-bot-runner-request-bad-effort.json", "SetBotRunnerRequest", { runtime: "claude", effort: "" }, "effort is not empty");

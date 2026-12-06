@@ -2,6 +2,7 @@
 
 use daemon::proto::RunEvent;
 use daemon::runtime::acp::AcpNormalizer;
+use daemon::runtime::antigravity::AntigravityNormalizer;
 use daemon::runtime::claude::{ClaudeNormalizer, EXITED_EARLY};
 use daemon::runtime::codex::CodexNormalizer;
 use serde_json::Value;
@@ -713,5 +714,47 @@ fn claude_early_exit_with_another_programs_401_is_not_signed_out() {
     assert_eq!(
         n.failure_of(Some("401 Unauthorized")).unwrap().kind,
         "signed_out"
+    );
+}
+
+#[test]
+fn antigravity_success_sample() {
+    let mut n = AntigravityNormalizer::new("antigravity".into(), None);
+    let mut evs = n.queue_turn();
+    for v in lines("antigravity-synthetic-success.jsonl") {
+        evs.extend(n.on_line(&v));
+    }
+    assert_eq!(
+        types(&evs),
+        [
+            "turn.started",
+            "session",
+            "tool.call",
+            "plan",
+            "tool.result",
+            "tool.call",
+            "tool.result",
+            "tool.call",
+            "tool.result",
+            "file.change",
+            "message.delta",
+            "message.delta",
+            "message",
+            "turn.completed",
+        ]
+    );
+    assert_eq!(n.session_id.as_deref(), Some("conv-agy-1"));
+    assert_eq!(n.last_result.as_deref(), Some("Done."));
+    let u = n.usage.clone().unwrap();
+    assert_eq!((u.input_tokens, u.output_tokens), (500, 20));
+    assert_eq!(u.models.len(), 1);
+    assert_eq!(
+        (
+            u.models[0].model.as_str(),
+            u.models[0].input_tokens,
+            u.models[0].output_tokens,
+            u.models[0].cache_read_tokens
+        ),
+        ("gemini-4-neon-high", 100, 20, Some(400))
     );
 }

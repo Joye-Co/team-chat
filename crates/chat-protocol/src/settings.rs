@@ -576,6 +576,8 @@ pub enum AiProvider {
     Anthropic,
     #[serde(rename = "deepseek")]
     Deepseek,
+    #[serde(rename = "gemini")]
+    Gemini,
     #[serde(rename = "openai-compatible")]
     OpenaiCompatible,
     #[serde(other)]
@@ -588,6 +590,7 @@ impl AiProvider {
         match self {
             AiProvider::Anthropic => "claude-haiku-5-5",
             AiProvider::Deepseek => "deepseek-chat",
+            AiProvider::Gemini => "gemini-4-hydrogen",
             AiProvider::OpenaiCompatible | AiProvider::Unknown => "",
         }
     }
@@ -766,7 +769,10 @@ pub type TestAiServiceRequest = UpdateAiServiceRequest;
 impl UpdateAiServiceRequest {
     pub fn validate(&self) -> Validation {
         if self.provider == AiProvider::Unknown {
-            return invalid("provider", "anthropic, deepseek or openai-compatible");
+            return invalid(
+                "provider",
+                "anthropic, deepseek, gemini or openai-compatible",
+            );
         }
         check_model(&self.model)?;
         match &self.base_url {
