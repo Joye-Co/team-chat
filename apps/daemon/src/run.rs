@@ -1545,7 +1545,7 @@ mod tests {
         );
         let mut text =
             "server_url = \"http://127.0.0.1:1\"\ntoken_file = \"/nonexistent\"\n".to_string();
-        for kind in ["claude", "codex", "acp", "pty"] {
+        for kind in ["claude", "codex", "antigravity", "acp", "pty"] {
             text.push_str(&format!(
                 "[runtimes.{kind}]\nkind = \"{kind}\"\ncommand = \"x\"\nenv = {{ CLAUDE_CODE_DISABLE_AUTO_MEMORY = '0' }}\n"
             ));
@@ -1557,7 +1557,7 @@ mod tests {
                 .map(|(_, v)| v.clone())
                 .collect()
         };
-        for kind in ["claude", "codex", "acp", "pty"] {
+        for kind in ["claude", "codex", "antigravity", "acp", "pty"] {
             for aside in [false, true] {
                 let mut rt = cfg.runtimes[kind].clone();
                 let mut a: RunAssign = serde_json::from_value(serde_json::json!({

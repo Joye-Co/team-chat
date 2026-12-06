@@ -1532,7 +1532,7 @@ impl MachineInfo {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CliChoice {
     pub runtime: String,
-    /// What the runtime runs: "claude", "codex", "acp" or "pty".
+    /// What the runtime runs: "claude", "codex", "antigravity", "acp" or "pty".
     pub kind: String,
     /// Empty = the computer did not say: the model is typed.
     pub models: Vec<ModelChoice>,
@@ -3588,6 +3588,7 @@ impl Default for ApprovalDefaults {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AiProviderKind {
     Deepseek,
+    Gemini,
     Anthropic,
     /// Any provider with an OpenAI-style `/chat/completions` API at its own address.
     OpenaiCompatible,
@@ -3595,8 +3596,9 @@ pub enum AiProviderKind {
 
 impl AiProviderKind {
     /// In the order of the 服务商 menu: the cheapest first.
-    pub const ALL: [AiProviderKind; 3] = [
+    pub const ALL: [AiProviderKind; 4] = [
         AiProviderKind::Deepseek,
+        AiProviderKind::Gemini,
         AiProviderKind::Anthropic,
         AiProviderKind::OpenaiCompatible,
     ];
@@ -3605,6 +3607,7 @@ impl AiProviderKind {
     pub fn default_model(self) -> &'static str {
         match self {
             AiProviderKind::Deepseek => "deepseek-chat",
+            AiProviderKind::Gemini => "gemini-4-hydrogen",
             AiProviderKind::Anthropic => "claude-haiku-5-5",
             AiProviderKind::OpenaiCompatible => "",
         }

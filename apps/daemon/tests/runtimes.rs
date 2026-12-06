@@ -1901,3 +1901,150 @@ async fn acp_gets_the_full_prompt_when_the_session_is_lost() {
     );
     assert!(!o.resume_missed);
 }
+
+#[tokio::test]
+async fn antigravity_streams_follows_up_resumes_and_cleans_up_hooks() {
+    // 1. Streaming + model + note + follow-up input queued during open turn.
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = spec(
+        dir.path(),
+        "antigravity",
+        &fake("fake_antigravity.py"),
+        &[],
+        "hold first",
+    );
+    s.model = Some("gemini-4-neon-high".into());
+    s.note = Some("TEAM NOTE".into());
+    let sent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sent2 = sent.clone();
+    let (o, evs) = drive(s, move |ev| {
+        if matches!(ev, RunEvent::Message { .. })
+            && !sent2.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Some(Control::Input {
+                input_id: "i1".into(),
+                text: "follow up".into(),
+            });
+        }
+        None
+    })
+    .await;
+    assert_eq!(o.status, Status::Succeeded, "{o:?}");
+    assert_eq!(o.session_id.as_deref(), Some("agy-sess-1"));
+    assert!(o.session_file.as_ref().is_some_and(|p| p.is_file()));
+    assert_eq!(o.result_text.as_deref(), Some("agy 2: follow up"));
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, RunEvent::InputAccepted { input_id } if input_id == "i1"))
+    );
+    let a: Vec<String> =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("work/argv.json")).unwrap())
+            .unwrap();
+    assert!(a.windows(2).any(|w| w == ["--model", "gemini-4-neon-high"]));
+
+    // 2. Resume with existing brain dir uses `--conversation`, missing dir falls back to `fullPrompt`.
+    let mut s2 = spec(
+        dir.path(),
+        "antigravity",
+        &fake("fake_antigravity.py"),
+        &[],
+        "new turn",
+    );
+    s2.resume_session_id = Some("agy-sess-1".into());
+    s2.full_prompt = Some("whole topic".into());
+    let (o2, _) = drive(s2, |_| None).await;
+    assert_eq!(o2.status, Status::Succeeded, "{o2:?}");
+    assert!(!o2.resume_missed);
+    assert_eq!(o2.result_text.as_deref(), Some("agy 1: new turn"));
+    let a2: Vec<String> =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("work/argv.json")).unwrap())
+            .unwrap();
+    assert!(a2.windows(2).any(|w| w == ["--conversation", "agy-sess-1"]));
+
+    let dir_gone = tempfile::tempdir().unwrap();
+    let mut s3 = spec(
+        dir_gone.path(),
+        "antigravity",
+        &fake("fake_antigravity.py"),
+        &[],
+        "only new",
+    );
+    s3.resume_session_id = Some("missing-conv".into());
+    s3.full_prompt = Some("whole topic".into());
+    let (o3, _) = drive(s3, |_| None).await;
+    assert!(o3.resume_missed);
+    assert_eq!(o3.result_text.as_deref(), Some("agy 1: whole topic"));
+
+    // 3. Aside is rejected.
+    let mut s_aside = spec(
+        dir_gone.path(),
+        "antigravity",
+        &fake("fake_antigravity.py"),
+        &[],
+        "hi",
+    );
+    s_aside.aside = true;
+    let (o_aside, _) = drive(s_aside, |_| None).await;
+    assert_eq!(o_aside.status, Status::Failed);
+}
+
+#[tokio::test]
+async fn antigravity_discovers_models_and_installs_then_cleans_hooks() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = RuntimeConfig {
+        kind: "antigravity".into(),
+        command: Some(fake("fake_antigravity.py")),
+        args: vec![],
+        env: BTreeMap::new(),
+        model: None,
+        models: None,
+        efforts: None,
+        approval_policy: None,
+        sandbox: None,
+        permission_mode: None,
+        allowed_tools: None,
+        asks_permission: false,
+    };
+    let found = daemon::models::discover(
+        &rt,
+        Some(std::path::Path::new(&fake("fake_antigravity.py"))),
+    )
+    .await;
+    let models = found.models.unwrap();
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0].id, "gemini-4-neon-high");
+    assert_eq!(found.efforts, None);
+
+    // Existing `.agents/hooks.json` is preserved and restored after a gated run.
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(work.join(".agents")).unwrap();
+    let original = br#"{"user-hook":{"PreToolUse":[]}}"#;
+    std::fs::write(work.join(".agents/hooks.json"), original).unwrap();
+    let mut s = spec(
+        dir.path(),
+        "antigravity",
+        &fake("fake_antigravity.py"),
+        &[],
+        "gated check",
+    );
+    // Use a shell-script hook stub so `fake_antigravity.py` exercises `.agents/hooks.json`.
+    let hook = dir.path().join("hook-deny.sh");
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\necho '{\"decision\":\"deny\",\"reason\":\"declined by test\"}'\n",
+    )
+    .unwrap();
+    daemon::sys::set_mode(&hook, 0o755).unwrap();
+    s.gate_hook = Some(hook);
+    let (o, _) = drive(s, |_| None).await;
+    assert_eq!(o.status, Status::Succeeded, "{o:?}");
+    let rec: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(work.join("gate-agy.json")).unwrap())
+            .unwrap();
+    assert_eq!(rec["merge"], "declined by test");
+    assert_eq!(rec["ls"], "declined by test");
+    assert_eq!(
+        std::fs::read(work.join(".agents/hooks.json")).unwrap(),
+        original
+    );
+}

@@ -67,8 +67,10 @@ export function addSettingsFixtures({ ok, bad, T0, ID, base }: SettingsCtx) {
   ok("http/ai-service.json", "AiServiceConfig", ai);
   ok("http/ai-service-unset.json", "AiServiceConfig", { provider: null, model: "", baseUrl: null, keySet: false, keyHint: null, updatedAt: 0 }, "not set up");
   ok("http/ai-service-compatible.json", "AiServiceConfig", { ...ai, provider: "openai-compatible", model: "qwen-turbo", baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1" }, "OpenAI-compatible with its base URL");
+  ok("http/ai-service-gemini.json", "AiServiceConfig", { ...ai, provider: "gemini", model: "gemini-4-hydrogen" }, "Google Gemini");
   bad("http/ai-service-long-hint.json", "AiServiceConfig", { ...ai, keyHint: "sk-a1b2" }, "the hint is at most 4 characters");
   ok("http/update-ai-service.json", "UpdateAiServiceRequest", { provider: "anthropic", model: "claude-haiku-5-5", apiKey: "sk-ant-test-0000" });
+  ok("http/update-ai-service-gemini.json", "UpdateAiServiceRequest", { provider: "gemini", model: "gemini-4-hydrogen", apiKey: "AIzaSyTest0000" });
   ok("http/update-ai-service-keep-key.json", "UpdateAiServiceRequest", { provider: "deepseek", model: "deepseek-reasoner" }, "the saved key stays");
   bad("http/update-ai-service-no-base-url.json", "UpdateAiServiceRequest", { provider: "openai-compatible", model: "m", apiKey: "sk-test-0000" }, "openai-compatible needs baseUrl");
   bad("http/update-ai-service-http.json", "UpdateAiServiceRequest", { provider: "openai-compatible", model: "m", baseUrl: "http://example.com/v1" }, "https only");

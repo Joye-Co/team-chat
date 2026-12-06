@@ -86,7 +86,15 @@ function normalize(id: string): string {
  */
 export function matchModel(prices: PriceList, model: string): { id: string; price: ModelPrice } | null {
   const id = normalize(model);
-  const tries = [id, id.replace(/[-@]\d{8}$/, ""), id.replace(/-latest$/, ""), id.replace(/[-@]\d{4}-\d{2}-\d{2}$/, "")];
+  const tries = [
+    id,
+    id.replace(/[-@]\d{8}$/, ""),
+    id.replace(/-latest$/, ""),
+    id.replace(/[-@]\d{4}-\d{2}-\d{2}$/, ""),
+    // Antigravity model slugs carry a reasoning effort suffix (e.g. `claude-opus-5-5-high`).
+    // Keep `-max` out so distinct models like `gpt-5.1-codex-max` never borrow another's price.
+    id.replace(/-(?:low|medium|high|xhigh)$/, ""),
+  ];
   for (const t of tries) {
     const p = prices.get(t);
     if (p) return { id: t, price: p };

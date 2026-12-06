@@ -506,6 +506,7 @@ crate::copy! {
     AI_PROVIDER = "服务商",
     AI_PROVIDER_PICK = "选择服务商",
     AI_PROVIDER_DEEPSEEK = "DeepSeek",
+    AI_PROVIDER_GEMINI = "Google",
     AI_PROVIDER_ANTHROPIC = "Anthropic",
     AI_PROVIDER_COMPATIBLE = "OpenAI 兼容",
     AI_MODEL = "模型",

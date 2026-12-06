@@ -366,7 +366,9 @@ impl TimelineView {
         None
     }
 
-    /// Renders a precomputed `Special` row in the v2 style.
+    /// Renders a precomputed `Special` row in the v2 style, and whether a
+    /// double-click anywhere on it replies (the 转给 line; the done card takes
+    /// it in its text column, 选了 has a click of its own).
     pub(super) fn v2_special_row_from(
         &mut self,
         message: &Message,
@@ -374,16 +376,18 @@ impl TimelineView {
         clock: gpui::SharedString,
         special: Special,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> (AnyElement, bool) {
         let author = self.v2_member(&message.author_id).cloned();
         match special {
-            Special::Routed(to) => self.v2_routing_row(author.as_ref(), &to, clock, cx),
-            Special::Decision(text) => {
-                self.v2_decision_row(message, author.as_ref(), &text, clock, cx)
-            }
-            Special::Done { title, rest, proof } => {
-                self.v2_done_card(message, key, author.as_ref(), clock, title, rest, proof, cx)
-            }
+            Special::Routed(to) => (self.v2_routing_row(author.as_ref(), &to, clock, cx), true),
+            Special::Decision(text) => (
+                self.v2_decision_row(message, author.as_ref(), &text, clock, cx),
+                false,
+            ),
+            Special::Done { title, rest, proof } => (
+                self.v2_done_card(message, key, author.as_ref(), clock, title, rest, proof, cx),
+                false,
+            ),
         }
     }
 
@@ -776,21 +780,25 @@ impl TimelineView {
             .pb(space::S4)
             .flex()
             .gap(space::S12)
-            .child(
-                div()
-                    .flex_none()
-                    .child(ui::MemberAvatar::new(author, GUTTER)),
-            )
-            .child(
-                div()
+            // The avatar @s its member like on every message row.
+            .child(self.avatar_hit(
+                author,
+                key,
+                GUTTER,
+                ui::MemberAvatar::new(author, GUTTER),
+                cx,
+            ))
+            .child({
+                let text = div()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .flex_col()
                     .gap(space::S6)
                     .child(self.v2_meta_clock(author, clock, false, cx))
-                    .child(card),
-            )
+                    .child(card);
+                self.quote_on_double_click(text, key, cx)
+            })
             .into_any_element()
     }
 

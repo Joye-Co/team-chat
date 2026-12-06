@@ -51,6 +51,7 @@ pub fn from_text(text: &str) -> Option<RunFailure> {
         "failed to authenticate",
         "please log in",
         "login required",
+        "authentication required",
     ]) {
         return of(kind::SIGNED_OUT);
     }
@@ -59,6 +60,8 @@ pub fn from_text(text: &str) -> Option<RunFailure> {
         "credit balance is too low",
         "out of extra usage",
         "usage_limit",
+        "quota",
+        "resource_exhausted",
     ]) || (t.contains("hit your") && t.contains("limit"))
     {
         return Some(RunFailure {
@@ -72,6 +75,7 @@ pub fn from_text(text: &str) -> Option<RunFailure> {
         "model is not supported",
         "unknown model",
         "invalid model",
+        "not recognized as a known model",
     ]) || (t.contains("model") && has(&["not_found_error", "does not exist"]))
     {
         return of(kind::MODEL);
@@ -104,9 +108,14 @@ pub fn from_stderr(text: &str) -> Option<RunFailure> {
         return Some(f);
     }
     let t = text.to_lowercase();
-    let own = ["not logged in", "please run /login", "invalid api key"]
-        .iter()
-        .any(|w| t.contains(w));
+    let own = [
+        "not logged in",
+        "please run /login",
+        "invalid api key",
+        "authentication required",
+    ]
+    .iter()
+    .any(|w| t.contains(w));
     if own { Some(f) } else { of(kind::OTHER) }
 }
 
@@ -374,5 +383,24 @@ mod tests {
             None
         );
         assert_eq!(from_codex(&Value::Null, "odd"), None);
+    }
+
+    #[test]
+    fn antigravity_words() {
+        assert_eq!(k(from_text("authentication required")), "signed_out");
+        assert_eq!(
+            k(from_stderr("authentication required: please sign in")),
+            "signed_out"
+        );
+        assert_eq!(
+            k(from_text(
+                "invalid model selection (--model \"bad\"): model bad is not recognized as a known model"
+            )),
+            "model"
+        );
+        assert_eq!(
+            k(from_text("RESOURCE_EXHAUSTED: model quota exceeded")),
+            "limit"
+        );
     }
 }

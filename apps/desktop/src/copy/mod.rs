@@ -528,7 +528,15 @@ pub(crate) mod tests {
             }
             if item == "model names" {
                 for model in [
-                    "model", "claude", "codex", "gpt", "gemini", "opus", "sonnet", "haiku",
+                    "model",
+                    "claude",
+                    "codex",
+                    "antigravity",
+                    "gpt",
+                    "gemini",
+                    "opus",
+                    "sonnet",
+                    "haiku",
                 ] {
                     ascii.push(model.to_string());
                 }

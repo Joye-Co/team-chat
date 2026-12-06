@@ -1,0 +1,49 @@
+{
+  "kind": "MachineUpFrame",
+  "valid": true,
+  "description": "daemon golden frame",
+  "value": {
+    "t": "hello",
+    "protocol": 1,
+    "machine": {
+      "id": "01JA0000000000000000000M03",
+      "name": "vps-host",
+      "labels": [
+        "linux"
+      ],
+      "daemonVersion": "1.5.0",
+      "os": "linux",
+      "arch": "x86_64",
+      "maxParallelRuns": 2,
+      "runsIn": "host"
+    },
+    "clis": [
+      {
+        "runtime": "antigravity",
+        "kind": "antigravity",
+        "command": "agy",
+        "version": "1.5.12",
+        "available": true,
+        "models": [
+          {
+            "id": "gemini-4-neon-high",
+            "name": "Gemini 4 Neon (High)"
+          }
+        ],
+        "gates": true,
+        "resume": true,
+        "aside": false
+      }
+    ],
+    "health": {
+      "diskFreeBytes": 240000000000,
+      "diskTotalBytes": 500000000000,
+      "load1": 0.5,
+      "load5": 0.4,
+      "load15": 0.3,
+      "cpuCount": 16,
+      "activeRuns": 0
+    },
+    "runs": []
+  }
+}

@@ -14,8 +14,8 @@ function fakeProviders(answer: (s: Seen) => Response): Seen[] {
   const seen: Seen[] = [];
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
     const req = new Request(input, init);
-    if (!/api\.deepseek\.com|api\.anthropic\.com|llm\.example\.com/.test(req.url)) return realFetch(input as RequestInfo, init);
-    const s: Seen = { url: req.url, auth: req.headers.get("authorization") ?? req.headers.get("x-api-key"), body: await req.json() };
+    if (!/api\.deepseek\.com|api\.anthropic\.com|generativelanguage\.googleapis\.com|llm\.example\.com/.test(req.url)) return realFetch(input as RequestInfo, init);
+    const s: Seen = { url: req.url, auth: req.headers.get("authorization") ?? req.headers.get("x-api-key") ?? req.headers.get("x-goog-api-key"), body: await req.json() };
     seen.push(s);
     return answer(s);
   });
@@ -157,5 +157,45 @@ describe("ai service", () => {
     expect(takesEffort("claude-haiku-4-5")).toBe(false);
     expect(takesEffort("claude-opus-4-5")).toBe(true);
     expect(takesEffort("claude-sonnet-4-5")).toBe(false);
+  });
+
+  it("calls Gemini through :generateContent for text and forced tool calls", async () => {
+    const owner = await createMember({ level: "owner" });
+    const gemKey = "AIzaSyGeminiTest0000";
+    const saved = await api("/v1/settings/ai", { method: "PUT", token: owner.token, body: { provider: "gemini", model: "gemini-4-hydrogen", apiKey: gemKey } });
+    expect(saved.status).toBe(200);
+    expect(saved.body).toMatchObject({ provider: "gemini", model: "gemini-4-hydrogen", baseUrl: null, keySet: true, keyHint: "0000" });
+
+    const seen = fakeProviders((s) => {
+      if (s.auth !== gemKey) return Response.json({ error: { message: "API key not valid." } }, { status: 400 });
+      if (s.body.tools) {
+        return Response.json({
+          candidates: [{ content: { parts: [{ thought: true, text: "thinking" }, { functionCall: { name: "answer", args: { ok: true } } }] } }],
+          usageMetadata: { promptTokenCount: 120, candidatesTokenCount: 10, cachedContentTokenCount: 20, thoughtsTokenCount: 5 },
+        });
+      }
+      return Response.json({
+        candidates: [{ content: { parts: [{ thought: true, text: "hidden" }, { text: "OK" }] } }],
+        usageMetadata: { promptTokenCount: 50, candidatesTokenCount: 4, cachedContentTokenCount: 10 },
+      });
+    });
+
+    const ok = await api("/v1/settings/ai/test", { token: owner.token, body: { provider: "gemini", model: "gemini-4-hydrogen" } });
+    expect(ok.body).toMatchObject({ ok: true, text: { ok: true }, tool: { ok: true } });
+    expect(seen[0].url).toBe("https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent");
+    expect(seen[0].body.systemInstruction).toEqual({ parts: [{ text: "Reply with the single word OK." }] });
+    expect(seen[1].body.toolConfig).toEqual({ functionCallingConfig: { mode: "ANY", allowedFunctionNames: ["answer"] } });
+
+    const { callModel } = await import("../src/aiservice/providers");
+    const { callTool, PING_TOOL } = await import("../src/aiservice/tools");
+    const cfg = { provider: "gemini" as const, model: "gemini-4-hydrogen", baseUrl: null, apiKey: gemKey };
+    const textRes = await callModel(cfg, { system: "s", prompt: "p", maxTokens: 32 });
+    expect(textRes).toEqual({ ok: true, text: "OK", usage: { inputTokens: 40, outputTokens: 4, cacheReadTokens: 10 } });
+    const toolRes = await callTool(cfg, PING_TOOL);
+    expect(toolRes).toEqual({ ok: true, input: { ok: true }, usage: { inputTokens: 100, outputTokens: 15, cacheReadTokens: 20 } });
+
+    const bad = await api("/v1/settings/ai/test", { token: owner.token, body: { provider: "gemini", model: "gemini-4-hydrogen", apiKey: "AIzaSyWrongKey00" } });
+    expect(bad.body).toMatchObject({ ok: false, error: "400 API key not valid.", text: { ok: false, error: "400 API key not valid." } });
+    await api("/v1/settings/ai", { method: "DELETE", token: owner.token });
   });
 });

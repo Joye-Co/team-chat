@@ -3,10 +3,9 @@
 //! under one `settings` key in `layout.json`, beside the column widths; a
 //! self-test reads the defaults and never writes.
 
-use std::sync::{
-    Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+#[cfg(not(test))]
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -60,16 +59,30 @@ impl Default for LocalPrefs {
     }
 }
 
+#[cfg(not(test))]
 static CACHE: Mutex<Option<LocalPrefs>> = Mutex::new(None);
+#[cfg(test)]
+thread_local! {
+    static CACHE: std::cell::RefCell<Option<LocalPrefs>> = const { std::cell::RefCell::new(None) };
+}
 static SAVING: AtomicBool = AtomicBool::new(true);
 
-/// Self-tests and screenshot scenes: use the defaults and never write. Only the first call
-/// resets to the defaults: tests run in parallel, and a later call must not wipe what another
-/// test just changed.
-pub fn stop_saving() {
-    if SAVING.swap(false, Ordering::SeqCst) {
-        *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(LocalPrefs::default());
+fn with_cache<R>(f: impl FnOnce(&mut Option<LocalPrefs>) -> R) -> R {
+    #[cfg(not(test))]
+    {
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut cache)
     }
+    #[cfg(test)]
+    {
+        CACHE.with(|cache| f(&mut cache.borrow_mut()))
+    }
+}
+
+/// Self-tests and screenshot scenes: use the defaults and never write.
+pub fn stop_saving() {
+    SAVING.store(false, Ordering::SeqCst);
+    with_cache(|cache| *cache = Some(LocalPrefs::default()));
 }
 
 /// False in self-tests and screenshot scenes.
@@ -89,33 +102,33 @@ fn read_file() -> LocalPrefs {
 
 /// The current settings.
 pub fn get() -> LocalPrefs {
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache.get_or_insert_with(read_file).clone()
+    with_cache(|cache| cache.get_or_insert_with(read_file).clone())
 }
 
 /// Snapshot of action names that have custom shortcuts (one lock per render frame).
 pub fn custom_shortcut_actions() -> std::collections::BTreeSet<String> {
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache
-        .get_or_insert_with(read_file)
-        .shortcuts
-        .keys()
-        .cloned()
-        .collect()
+    with_cache(|cache| {
+        cache
+            .get_or_insert_with(read_file)
+            .shortcuts
+            .keys()
+            .cloned()
+            .collect()
+    })
 }
 
 /// Fast read of `message_size` without cloning `shortcuts` or `last_pane`.
 pub fn message_size() -> u8 {
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache.get_or_insert_with(read_file).message_size
+    with_cache(|cache| cache.get_or_insert_with(read_file).message_size)
 }
 
 /// Updates the in-memory settings cache without serializing to `layout.json` yet
 /// (for high-frequency slider drags; pair with [`flush`]).
 pub fn set_in_memory(f: impl FnOnce(&mut LocalPrefs)) {
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let prefs = cache.get_or_insert_with(read_file);
-    f(prefs);
+    with_cache(|cache| {
+        let prefs = cache.get_or_insert_with(read_file);
+        f(prefs);
+    });
 }
 
 /// Persists the current in-memory settings cache to `layout.json` (unless a self-test runs).
@@ -131,15 +144,13 @@ pub fn flush() {
 
 /// Changes the settings and saves them (unless a self-test runs or nothing changed).
 pub fn update(f: impl FnOnce(&mut LocalPrefs)) {
-    let next = {
-        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(next) = with_cache(|cache| {
         let prefs = cache.get_or_insert_with(read_file);
         let before = prefs.clone();
         f(prefs);
-        if *prefs == before {
-            return;
-        }
-        prefs.clone()
+        (*prefs != before).then(|| prefs.clone())
+    }) else {
+        return;
     };
     if SAVING.load(Ordering::SeqCst)
         && let Ok(value) = serde_json::to_value(&next)
@@ -171,5 +182,22 @@ mod tests {
         assert!(!p.sound);
         let out = serde_json::to_string(&p).unwrap();
         assert!(!out.contains("github"), "{out}");
+    }
+
+    #[test]
+    fn stop_saving_in_another_thread_does_not_clobber_test_prefs() {
+        stop_saving();
+        update(|p| {
+            p.shortcuts
+                .insert("test::OpenSettings".to_string(), "ctrl-shift-k".to_string());
+        });
+        std::thread::spawn(stop_saving).join().unwrap();
+        assert_eq!(
+            get()
+                .shortcuts
+                .get("test::OpenSettings")
+                .map(String::as_str),
+            Some("ctrl-shift-k")
+        );
     }
 }

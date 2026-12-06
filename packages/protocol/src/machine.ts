@@ -67,7 +67,7 @@ export const MachineInfo = z.object({
 });
 export type MachineInfo = z.infer<typeof MachineInfo>;
 
-export const CliKind = z.enum(["codex", "claude", "acp", "pty"]);
+export const CliKind = z.enum(["codex", "claude", "antigravity", "acp", "pty"]);
 /** A thinking effort name (思考强度), as the CLI spells it: "low", "high", "max"… */
 export const Effort = z.string().regex(/^[a-z][a-z0-9_-]{0,31}$/);
 export const MAX_CLI_MODELS = 50;

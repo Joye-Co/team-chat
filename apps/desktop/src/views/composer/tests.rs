@@ -910,3 +910,142 @@ fn the_next_step_hint_follows_the_members_the_draft_names(cx: &mut TestAppContex
     // A member of the 群 who is not at work: no one at work reads this draft.
     assert_eq!(hint("@小王 看看", vcx), None);
 }
+
+/// Clicking the native composer frame (`composer-box`) outside the textarea
+/// focuses the input when enabled, while clicking the toolbar buttons (`add`,
+/// `mention`, `send`) stops propagation cleanly so the frame does not steal or
+/// trigger focus on mouse down.
+#[gpui::test]
+fn clicking_native_composer_frame_focuses_input_and_toolbar_stops_propagation(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, point, px};
+    cx.update(gpui_component::init);
+    let provider = FakeProvider::new();
+    let dyn_provider: Arc<dyn ChatProvider> = provider.clone();
+    let other_focus = cx.update(|cx| cx.focus_handle());
+    let (view, vcx) = cx.add_window_view(move |window, cx| {
+        let services = Services::new(dyn_provider, cx);
+        services
+            .nav
+            .update(cx, |nav, cx| nav.open_topic(GROUP.into(), TOPIC.into(), cx));
+        let mut composer = ComposerView::new(services, window, cx);
+        composer.v2 = true;
+        composer
+    });
+    vcx.run_until_parked();
+
+    let blur_input = |vcx: &mut VisualTestContext| {
+        vcx.update(|window, cx| other_focus.focus(window, cx));
+        vcx.run_until_parked();
+    };
+    let is_focused = |vcx: &mut VisualTestContext| {
+        view.update_in(vcx, |this, window, cx| {
+            this.input_focus(cx).is_focused(window)
+        })
+    };
+
+    let box_bounds = vcx
+        .debug_bounds("composer-box")
+        .expect("composer-box drawn");
+    let editor_bounds = vcx
+        .debug_bounds("composer-editor")
+        .expect("composer-editor drawn");
+    let add_bounds = vcx
+        .debug_bounds("composer-add")
+        .expect("composer-add drawn");
+    let mention_bounds = vcx
+        .debug_bounds("composer-mention")
+        .expect("composer-mention drawn");
+    let send_bounds = vcx
+        .debug_bounds("composer-send")
+        .expect("composer-send drawn");
+
+    // 1. Clicking inside `composer-box` outside the textarea (e.g. top padding
+    // and the hint gap between `mention` and `send`) focuses the input.
+    blur_input(vcx);
+    assert!(!is_focused(vcx));
+    let top_padding = point(box_bounds.center().x, box_bounds.top() + px(3.));
+    assert!(!editor_bounds.contains(&top_padding));
+    vcx.simulate_click(top_padding, Modifiers::none());
+    vcx.run_until_parked();
+    assert!(
+        is_focused(vcx),
+        "clicking top padding of composer-box focuses the input"
+    );
+
+    blur_input(vcx);
+    let hint_area = point(
+        (mention_bounds.right() + send_bounds.left()) * 0.5,
+        mention_bounds.center().y,
+    );
+    assert!(box_bounds.contains(&hint_area));
+    assert!(!editor_bounds.contains(&hint_area));
+    vcx.simulate_click(hint_area, Modifiers::none());
+    vcx.run_until_parked();
+    assert!(
+        is_focused(vcx),
+        "clicking the hint area of composer-box focuses the input"
+    );
+
+    // 2. Clicking `add` stops mouse-down propagation and does not focus input.
+    blur_input(vcx);
+    vcx.simulate_click(add_bounds.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert!(
+        !is_focused(vcx),
+        "clicking add stops propagation instead of focusing the input"
+    );
+
+    // 3. Mouse-down on `mention` stops propagation before its click handler runs.
+    blur_input(vcx);
+    vcx.simulate_event(MouseDownEvent {
+        position: mention_bounds.center(),
+        button: MouseButton::Left,
+        modifiers: Modifiers::none(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    vcx.run_until_parked();
+    assert!(
+        !is_focused(vcx),
+        "mouse-down on mention stops propagation so composer-box does not focus"
+    );
+    vcx.simulate_event(MouseUpEvent {
+        position: mention_bounds.center(),
+        button: MouseButton::Left,
+        modifiers: Modifiers::none(),
+        click_count: 1,
+    });
+    vcx.run_until_parked();
+    assert_eq!(view.update(vcx, |this, cx| this.text(cx)), "@");
+
+    // 4. Clicking `send` (both disabled when empty and ready when filled)
+    // stops propagation without focusing the input.
+    view.update_in(vcx, |this, window, cx| this.set_text("", window, cx));
+    blur_input(vcx);
+    vcx.simulate_click(send_bounds.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert!(
+        !is_focused(vcx),
+        "clicking disabled send stops propagation instead of focusing the input"
+    );
+
+    let before_count = provider
+        .messages(GROUP, TOPIC, usize::MAX / 2)
+        .messages
+        .len();
+    view.update_in(vcx, |this, window, cx| this.set_text("hello", window, cx));
+    blur_input(vcx);
+    vcx.simulate_click(send_bounds.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert!(
+        !is_focused(vcx),
+        "clicking enabled send stops propagation instead of focusing the input"
+    );
+    let after_count = provider
+        .messages(GROUP, TOPIC, usize::MAX / 2)
+        .messages
+        .len();
+    assert_eq!(after_count, before_count + 1, "send still submits the text");
+}

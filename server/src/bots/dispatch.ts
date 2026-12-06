@@ -201,6 +201,7 @@ export function failureKind(failure: { kind?: unknown } | undefined, raw: string
 export function cliName(kind: string | undefined, runtime: string): string {
   if (kind === "claude") return "Claude Code";
   if (kind === "codex") return "Codex";
+  if (kind === "antigravity") return "Antigravity";
   return runtime;
 }
 
@@ -211,7 +212,7 @@ export function cliName(kind: string | undefined, runtime: string): string {
  */
 export function cliEntryName(kind: string | undefined, runtime: string): string {
   const cli = cliName(kind, runtime);
-  return (kind === "claude" || kind === "codex") && runtime !== kind ? `${cli}（${runtime}）` : cli;
+  return (kind === "claude" || kind === "codex" || kind === "antigravity") && runtime !== kind ? `${cli}（${runtime}）` : cli;
 }
 
 /** `11 月 13 日 15:00` (`今天 15:00` on the same day) on the team's clock `zone`. */

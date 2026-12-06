@@ -72,6 +72,8 @@ describe("team usage", () => {
   it("matches the model a run used, by its own id only", () => {
     expect(matchModel(LIST, "claude-opus-5-5")?.id).toBe("claude-opus-5-5");
     expect(matchModel(LIST, "Claude-Opus-5-5-20261001")?.id).toBe("claude-opus-5-5");
+    expect(matchModel(LIST, "claude-opus-5-5-high")?.id).toBe("claude-opus-5-5");
+    expect(matchModel(LIST, "claude-opus-5-5-medium")?.id).toBe("claude-opus-5-5");
     expect(matchModel(LIST, "openai/gpt-5.1-codex")?.id).toBe("gpt-5.1-codex");
     // Never another model's price: a longer id is a different model.
     expect(matchModel(LIST, "gpt-5.1-codex-max")).toBeNull();

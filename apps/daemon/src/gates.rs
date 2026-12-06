@@ -61,7 +61,7 @@ pub const SHIM_CALL_WAIT: Duration = Duration::from_secs(100);
 /// [`Gates::allows`] answers. ACP: each `session/request_permission` of the agent is answered
 /// the same way.
 pub fn enforced_by(kind: &str) -> bool {
-    matches!(kind, "claude" | "codex" | "acp")
+    matches!(kind, "claude" | "codex" | "antigravity" | "acp")
 }
 
 /// The oldest Claude Code whose runs are gated on Windows: the version the Windows tests run
@@ -875,14 +875,64 @@ around it; do the rest another way, or say in your answer what is left for a per
 pub const SHELL_TOOLS: &[&str] = &["Bash", "PowerShell", "Monitor"];
 
 /// What the hook checks: the command of a shell tool, or an MCP tool call as
-/// `<tool> <input JSON>`. None for other tools (they pass).
+/// `<tool> <input JSON>`. Supports both Claude Code (`tool_name`/`tool_input`) and Antigravity
+/// (`toolCall.name`/`toolCall.args`) hook payloads. None for other tools (they pass).
 pub fn hook_command(input: &Value) -> Option<String> {
+    if let Some(tc) = input.get("toolCall") {
+        let name = tc["name"].as_str()?;
+        let args = &tc["args"];
+        if name == "run_command" {
+            return args["CommandLine"].as_str().map(str::to_string);
+        }
+        if name == "call_mcp_tool" {
+            let server = args["ServerName"].as_str().unwrap_or_default();
+            let tool = args["ToolName"].as_str().unwrap_or_default();
+            return (!server.is_empty() || !tool.is_empty())
+                .then(|| format!("mcp__{server}__{tool} {}", args["Arguments"]));
+        }
+        if name.starts_with("mcp_") {
+            return Some(format!("{name} {args}"));
+        }
+        return None;
+    }
     let tool = input["tool_name"].as_str()?;
     if SHELL_TOOLS.contains(&tool) {
         return input["tool_input"]["command"].as_str().map(str::to_string);
     }
     tool.starts_with("mcp__")
         .then(|| format!("{tool} {}", input["tool_input"]))
+}
+
+/// Antigravity PreToolUse hook output (`decision`: `"allow"` or `"deny"`).
+pub fn antigravity_hook_output(answer: &Value) -> Option<Value> {
+    let r = &answer["result"];
+    if answer["ok"] != json!(true) {
+        return None;
+    }
+    if r["decision"] == "deny" {
+        Some(json!({
+            "decision": "deny",
+            "reason": r["reason"].as_str().unwrap_or("a person declined this command"),
+        }))
+    } else {
+        Some(json!({ "decision": "allow" }))
+    }
+}
+
+/// Antigravity PreToolUse fail-closed output when the daemon cannot be reached.
+pub fn antigravity_hook_failure(why: &str, closed: bool) -> Option<Value> {
+    closed.then(|| {
+        json!({
+            "decision": "deny",
+            "reason": format!(
+                concat!(
+                    "this command did not run: the machine could not check whether it needs a ",
+                    "person's approval ({}). Wait a few seconds, then run the same command again."
+                ),
+                why
+            ),
+        })
+    })
 }
 
 /// The hook's output for a `gate.check` answer: the PreToolUse deny decision, or None (no
@@ -927,24 +977,52 @@ fn hook_answer(
     closed: bool,
     ask: Option<&dyn Fn(Value) -> Result<Value, String>>,
 ) -> (Option<Value>, Option<String>) {
-    let failed = |why: String| (hook_failure(&why, closed), Some(why));
     let input: Value = match serde_json::from_slice(input) {
         Ok(v) => v,
-        Err(e) => return failed(format!("the hook input is not JSON: {e}")),
+        Err(e) => {
+            let why = format!("the hook input is not JSON: {e}");
+            return (hook_failure(&why, closed), Some(why));
+        }
+    };
+    let is_agy = input.get("toolCall").is_some();
+    let failed = |why: String| {
+        let out = if is_agy {
+            antigravity_hook_failure(&why, closed)
+        } else {
+            hook_failure(&why, closed)
+        };
+        (out, Some(why))
     };
     let Some(command) = hook_command(&input) else {
-        return (None, None);
+        return if is_agy {
+            (Some(json!({ "decision": "allow" })), None)
+        } else {
+            (None, None)
+        };
     };
     let Some(ask) = ask else {
         return failed("not inside a run".into());
     };
-    let tool = input["tool_name"].as_str().unwrap_or_default();
+    let tool = if is_agy {
+        input["toolCall"]["name"].as_str().unwrap_or_default()
+    } else {
+        input["tool_name"].as_str().unwrap_or_default()
+    };
     match ask(json!({ "tool": tool, "command": command })) {
-        Ok(answer) => match hook_output(&answer) {
-            Some(out) => (Some(out), None),
-            None if answer["ok"] != json!(true) => failed(answer["error"].to_string()),
-            None => (None, None),
-        },
+        Ok(answer) => {
+            if is_agy {
+                match antigravity_hook_output(&answer) {
+                    Some(out) => (Some(out), None),
+                    None => failed(answer["error"].to_string()),
+                }
+            } else {
+                match hook_output(&answer) {
+                    Some(out) => (Some(out), None),
+                    None if answer["ok"] != json!(true) => failed(answer["error"].to_string()),
+                    None => (None, None),
+                }
+            }
+        }
         Err(e) => failed(e),
     }
 }
@@ -1060,6 +1138,36 @@ pub fn claude_settings_as(chat_run: &std::path::Path, exec_form: bool) -> Value 
 /// The tools the hook runs before: the shell tools and every MCP tool.
 fn matcher() -> String {
     format!("^({}|mcp__.*)$", SHELL_TOOLS.join("|"))
+}
+
+/// Root key added to `.agents/hooks.json` during a gated Antigravity run.
+pub const ANTIGRAVITY_HOOK_NAME: &str = "team-chat-gate";
+
+/// Hook group value for Antigravity `.agents/hooks.json`.
+pub fn antigravity_gate_entry(chat_run: &std::path::Path) -> Value {
+    let path = chat_run.display().to_string();
+    let cmd = if cfg!(windows) {
+        format!("\"{}\" gate", path.replace('\\', "/"))
+    } else {
+        format!("{} gate", shell_quote(&path))
+    };
+    json!({
+        "PreToolUse": [{
+            "matcher": "run_command|call_mcp_tool|mcp_.*",
+            "hooks": [{
+                "type": "command",
+                "command": cmd,
+                "timeout": HOOK_WAIT.as_secs(),
+            }],
+        }],
+    })
+}
+
+/// Full `.agents/hooks.json` document when none existed before the run.
+pub fn antigravity_hooks(chat_run: &std::path::Path) -> Value {
+    json!({
+        ANTIGRAVITY_HOOK_NAME: antigravity_gate_entry(chat_run),
+    })
 }
 
 /// One shell word.
@@ -1551,8 +1659,14 @@ mod tests {
         // asks is not stopped, so the server keeps the rules in its prompt.
         assert!(reported_for("acp", None, true));
         assert!(!reported_for("acp", None, false));
+        assert!(reported_for("antigravity", None, false));
         assert!(!reported_for("pty", None, true));
-        assert!(enforced_by("claude") && enforced_by("codex") && enforced_by("acp"));
+        assert!(
+            enforced_by("claude")
+                && enforced_by("codex")
+                && enforced_by("antigravity")
+                && enforced_by("acp")
+        );
         assert!(!enforced_by("pty"));
     }
 
@@ -1979,6 +2093,65 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("run ended")
+        );
+    }
+
+    #[test]
+    fn antigravity_hook_parses_tools_and_fails_closed() {
+        let cmd = json!({
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "id": "t1",
+                "name": "run_command",
+                "args": { "CommandLine": "gh pr merge 7" }
+            }
+        });
+        assert_eq!(hook_command(&cmd).as_deref(), Some("gh pr merge 7"));
+
+        let mcp = json!({
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "id": "t2",
+                "name": "call_mcp_tool",
+                "args": { "ServerName": "github", "ToolName": "merge_pr", "Arguments": { "n": 7 } }
+            }
+        });
+        assert_eq!(
+            hook_command(&mcp).as_deref(),
+            Some("mcp__github__merge_pr {\"n\":7}")
+        );
+
+        let read = serde_json::to_vec(&json!({
+            "hookEventName": "PreToolUse",
+            "toolCall": { "id": "t3", "name": "read_file", "args": { "Path": "a.txt" } }
+        }))
+        .unwrap();
+        assert_eq!(
+            hook_answer(&read, true, None),
+            (Some(json!({ "decision": "allow" })), None)
+        );
+
+        let bytes = serde_json::to_vec(&cmd).unwrap();
+        let allow = |_: Value| Ok(json!({ "ok": true, "result": { "decision": "allow" } }));
+        let deny =
+            |_: Value| Ok(json!({ "ok": true, "result": { "decision": "deny", "reason": "no" } }));
+        assert_eq!(
+            hook_answer(&bytes, true, Some(&allow)),
+            (Some(json!({ "decision": "allow" })), None)
+        );
+        assert_eq!(
+            hook_answer(&bytes, true, Some(&deny)),
+            (Some(json!({ "decision": "deny", "reason": "no" })), None)
+        );
+
+        let (out, err) = hook_answer(&bytes, true, None);
+        assert!(err.is_some());
+        assert_eq!(out.as_ref().unwrap()["decision"], "deny");
+
+        let hooks = antigravity_hooks(std::path::Path::new("/tmp/run dir/bin/chat-run"));
+        assert_eq!(
+            hooks["team-chat-gate"]["PreToolUse"][0]["matcher"],
+            "run_command|call_mcp_tool|mcp_.*"
         );
     }
 }

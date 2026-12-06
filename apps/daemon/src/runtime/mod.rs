@@ -5,6 +5,7 @@
 //! [`Outcome`] when the run is over.
 
 pub mod acp;
+pub mod antigravity;
 pub mod claude;
 pub mod codex;
 pub mod pty;
@@ -168,6 +169,7 @@ pub fn for_kind(kind: &str) -> Option<Box<dyn Runtime>> {
     match kind {
         "codex" => Some(Box::new(codex::CodexRuntime)),
         "claude" => Some(Box::new(claude::ClaudeRuntime)),
+        "antigravity" => Some(Box::new(antigravity::AntigravityRuntime)),
         "acp" => Some(Box::new(acp::AcpRuntime)),
         "pty" => Some(Box::new(pty::PtyRuntime)),
         _ => None,

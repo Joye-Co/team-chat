@@ -94,7 +94,7 @@ Before `welcome` the daemon sends nothing else, and the server sends nothing but
 { t: "run.session", runId, seq, at, ok: boolean, source?: "cli" | "stream",
   bytes?: number, gzipBytes?: number, sha256?: string, error?: string }
 
-CliInfo   = { runtime: string, kind: "codex" | "claude" | "acp" | "pty", command: string,
+CliInfo   = { runtime: string, kind: "codex" | "claude" | "antigravity" | "acp" | "pty", command: string,
               version?: string, available: boolean }
               // runtime = the name configured on the machine; run.assign.runtime names one
 Health    = { diskFreeBytes, diskTotalBytes, load1, load5, load15, cpuCount, activeRuns }
@@ -428,9 +428,9 @@ server frames and ignores unknown fields, so it must never get work it cannot do
 | --- | --- |
 | `pause` | `run.pause`: interrupts the CLI turn where the CLI supports it, else sends SIGSTOP to the run's process group, stops the stall timer and the `maxDurationMs` clock, and emits `paused { paused: true, by }`. `run.resume`: SIGCONT, restarts both clocks (the deadline moves by the paused time), emits `paused { paused: false }` and, when `note` is set, gives the CLI as its next input a line that says a person paused it, who (the member id) and for how long, then the note. A cancel while paused resumes first. |
 | `answer` | `run.input.answer` and `run.input.artifactEvent` reach the CLI as typed, untrusted data (a tool result of the CLI's own ask, or a user line with a fenced JSON block). `text` holds the same content as text for daemons without the feature. |
-| `aside` | `run.assign.kind = "aside"`: the run is read-only (Codex sandbox `read-only` with no MCP servers or web tools, Claude Code permission mode `plan` with only the read tools, no repo write) whatever `daemon.toml` or the CLI's own settings say. ACP agents and the PTY have no read-only mode: their `CliInfo.aside` is false and the daemon rejects such a run. |
+| `aside` | `run.assign.kind = "aside"`: the run is read-only (Codex sandbox `read-only` with no MCP servers or web tools, Claude Code permission mode `plan` with only the read tools, no repo write) whatever `daemon.toml` or the CLI's own settings say. Antigravity, ACP agents and the PTY have no read-only mode: their `CliInfo.aside` is false and the daemon rejects such a run. |
 | `acceptance` | The daemon forwards the CLI's acceptance criteria as the `acceptance` run event. |
-| `resume` | `run.assign.resumeSessionId`: the run continues that CLI session (Claude Code `--resume`, Codex `thread/resume`, ACP `session/load`) instead of starting a new one; `CliInfo.resume` says which CLIs can. |
+| `resume` | `run.assign.resumeSessionId`: the run continues that CLI session (Claude Code `--resume`, Codex `thread/resume`, Antigravity `--conversation`, ACP `session/load`) instead of starting a new one; `CliInfo.resume` says which CLIs can. |
 | `effort` | Reports `CliInfo.models` and `efforts` and runs with `run.assign.effort`, see "Models and effort". |
 | `context` | Answers the read-only topic context ops of `chat-run` (`topic.history`, `topic.message`, `context.search`, `file.get`, and from this version `topic.state`, `artifact.list`, `artifact.get`, `artifact.data.get`, `card.get`, `decisions.list`, `member.list`), see "Topic context". |
 | `groups` | Usable: `chat-run group list` and `--in <group id>` / `search --all` on the context ops: a run reads the other groups of the person it works for, see "Topic context". The server's prompt names them only to a daemon with this feature. |
@@ -451,7 +451,9 @@ How the 1.1 daemon does each one:
   answer has `agentCapabilities.loadSession`, `session/load { sessionId, cwd, mcpServers: [] }`
   with the new run's folder as `cwd`; the history the agent replays while it loads is not
   reported again, and an error answer falls back to `session/new` with a line telling the agent
-  that its earlier conversation is gone. The daemon asks each ACP agent (`initialize` only, at
+  that its earlier conversation is gone. Antigravity: when
+  `~/.gemini/antigravity-cli/brain/<id>` exists, `agy` starts with `--conversation <id>`; without
+  it, a new session starts. The daemon asks each ACP agent (`initialize` only, at
   most 15 s) when it reports its CLIs and sets `CliInfo.resume` from the answer; the server sends
   `resumeSessionId` only for a CLI with `resume: true` (absent: kinds `claude` and `codex`), so a
   CLI that cannot continue gets the full prompt, as a first run does. A session that read other
@@ -894,6 +896,9 @@ reports no `models`, and settings then let an admin type a model id.
   `sonnet`, `haiku`), and the `model` of the user's `settings.json` (`$CLAUDE_CONFIG_DIR`, default
   `~/.claude`) as `isDefault` when it is set. `efforts` is the list `claude --help` prints for
   `--effort` (`low, medium, high, xhigh, max` today), or none when the flag is missing.
+- **Antigravity**: `agy models` prints `<slug>\t<displayName>` lines; each slug already carries
+  its reasoning effort (`gemini-4-neon-high`, `claude-opus-5-5-high`, …), so `efforts` is left
+  unset (`CliModel.id` and `name` come directly from `agy models`).
 - **daemon.toml** may set `models = ["id", …]` and `efforts = […]` on a runtime: they replace what
   the daemon found (for ACP agents and the PTY, which report none otherwise).
 
@@ -987,6 +992,11 @@ An AI member runs with every permission; only the few kinds the team checked nee
   app-server` (0.159): the requests come with no delay a person would notice, an accepted
   command and a file change run as before, a declined one does not run and the turn goes on.
   A run without gates keeps approval `never`.
+- **Antigravity** (`CliInfo.gates = true` on every system): the daemon writes `.agents/hooks.json`
+  in the run's working folder (restoring any existing file and git exclude entry when the run
+  ends) with a `PreToolUse` hook (`matcher: "run_command|call_mcp_tool|mcp_.*"`) that runs
+  `<run folder>/bin/chat-run gate`, alongside the `PATH` shims (`BASH_ENV` and `ZDOTDIR`). A
+  match asks a person and returns `{ "decision": "deny", "reason": … }` or `{ "decision": "allow" }`.
 - **ACP** (`CliInfo.gates = true` only when its `[runtimes.<name>]` sets `asks_permission =
   true`): each `session/request_permission` is matched as the tool call's `rawInput.command` (a
   string or a list of words), else `<title> <rawInput JSON>`. No match (or a run without
