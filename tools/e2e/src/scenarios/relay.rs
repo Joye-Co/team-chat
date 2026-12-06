@@ -50,6 +50,7 @@ async fn run(c: &mut Ctx) -> Result<()> {
             name: h.name("relay-mac"),
             labels: Some(vec![label.clone()]),
             personal: None,
+            owner_id: None,
             note: None,
         })
         .await

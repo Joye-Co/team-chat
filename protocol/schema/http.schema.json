@@ -93,6 +93,10 @@
         "teamOwner": {
           "type": "boolean"
         },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1
+        },
         "deleted": {
           "type": "boolean"
         }
@@ -19707,6 +19711,10 @@
             "teamOwner": {
               "type": "boolean"
             },
+            "ownerId": {
+              "type": "string",
+              "minLength": 1
+            },
             "deleted": {
               "type": "boolean"
             }
@@ -19887,6 +19895,10 @@
             },
             "teamOwner": {
               "type": "boolean"
+            },
+            "ownerId": {
+              "type": "string",
+              "minLength": 1
             },
             "deleted": {
               "type": "boolean"
@@ -20197,6 +20209,10 @@
             "teamOwner": {
               "type": "boolean"
             },
+            "ownerId": {
+              "type": "string",
+              "minLength": 1
+            },
             "deleted": {
               "type": "boolean"
             }
@@ -20335,6 +20351,10 @@
         "teamOwner": {
           "type": "boolean"
         },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1
+        },
         "deleted": {
           "type": "boolean"
         }
@@ -20438,6 +20458,10 @@
           },
           "teamOwner": {
             "type": "boolean"
+          },
+          "ownerId": {
+            "type": "string",
+            "minLength": 1
           },
           "deleted": {
             "type": "boolean"
@@ -20550,6 +20574,10 @@
             "o19",
             "o20"
           ]
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1
         }
       },
       "required": [
@@ -20649,6 +20677,10 @@
             },
             "teamOwner": {
               "type": "boolean"
+            },
+            "ownerId": {
+              "type": "string",
+              "minLength": 1
             },
             "deleted": {
               "type": "boolean"
@@ -25128,6 +25160,10 @@
         },
         "teamOwner": {
           "type": "boolean"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1
         },
         "deleted": {
           "type": "boolean"
@@ -41269,6 +41305,25 @@
             "state"
           ]
         },
+        "vm": {
+          "type": "object",
+          "properties": {
+            "vcpus": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 16
+            },
+            "memMib": {
+              "type": "integer",
+              "minimum": 1024,
+              "maximum": 65536
+            }
+          },
+          "required": [
+            "vcpus",
+            "memMib"
+          ]
+        },
         "note": {
           "type": "string",
           "maxLength": 300
@@ -41311,6 +41366,10 @@
         },
         "personal": {
           "type": "boolean"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1
         },
         "note": {
           "type": "string",
@@ -41589,6 +41648,25 @@
               },
               "required": [
                 "state"
+              ]
+            },
+            "vm": {
+              "type": "object",
+              "properties": {
+                "vcpus": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 16
+                },
+                "memMib": {
+                  "type": "integer",
+                  "minimum": 1024,
+                  "maximum": 65536
+                }
+              },
+              "required": [
+                "vcpus",
+                "memMib"
               ]
             },
             "note": {
@@ -41892,6 +41970,25 @@
             },
             "required": [
               "state"
+            ]
+          },
+          "vm": {
+            "type": "object",
+            "properties": {
+              "vcpus": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 16
+              },
+              "memMib": {
+                "type": "integer",
+                "minimum": 1024,
+                "maximum": 65536
+              }
+            },
+            "required": [
+              "vcpus",
+              "memMib"
             ]
           },
           "note": {
@@ -45673,6 +45770,25 @@
                 "source",
                 "memberId",
                 "committer"
+              ]
+            },
+            "vm": {
+              "type": "object",
+              "properties": {
+                "vcpus": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 16
+                },
+                "memMib": {
+                  "type": "integer",
+                  "minimum": 1024,
+                  "maximum": 65536
+                }
+              },
+              "required": [
+                "vcpus",
+                "memMib"
               ]
             }
           },
@@ -68889,6 +69005,32 @@
             {
               "type": "string",
               "const": "me"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "vm": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "vcpus": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 16
+                },
+                "memMib": {
+                  "type": "integer",
+                  "minimum": 1024,
+                  "maximum": 65536
+                }
+              },
+              "required": [
+                "vcpus",
+                "memMib"
+              ]
             },
             {
               "type": "null"
