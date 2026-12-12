@@ -7,7 +7,7 @@ import { describe, expect, it } from "vitest";
 import { STALL_MS, TEXT } from "../src/bots/dispatch";
 import type { BotsEnv } from "../src/bots/env";
 import { ACK_EMOJI } from "@chat/protocol";
-import { PROOF_TEXT, doneCard, prRefs, testCounts } from "../src/bots/proof";
+import { PROOF_TEXT, doneCard, plainTitle, prRefs, testCounts } from "../src/bots/proof";
 import { BASE, Client, type TestMember, api, clientMsgId, createGroup, createMember, sockets, waitUntil } from "./helpers";
 import { downViolations } from "./daemon";
 
@@ -153,6 +153,16 @@ describe("done card rules", () => {
     expect(card).not.toBeNull();
     expect(card?.fallback.length).toBeLessThanOrEqual(4000);
     expect(card?.title.length).toBeLessThanOrEqual(200);
+  });
+
+  it("drop the inline Markdown of the first line from the plain-text title", () => {
+    const result = "我现在能在 **2 台电脑**上干活。这次在 **MacBook Pro** 上，另一台是 **tc-runner 宿主机**。\n\n| a | b |\n|---|---|";
+    const card = doneCard({ runId: "r", result, prs: [], artifacts: [], acceptance: [] });
+    expect(card?.title).toBe("我现在能在 2 台电脑上干活。这次在 MacBook Pro 上，另一台是 tc-runner 宿主机。");
+    expect(card?.fallback).toBe(result);
+    expect(plainTitle("## 修好了 *标题* 和 ~~旧的~~ [PR](https://x.dev/1)")).toBe("修好了 标题 和 旧的 PR");
+    expect(plainTitle("> 跑了 `a**b**` 和 __粗体__")).toBe("跑了 a**b** 和 粗体");
+    expect(plainTitle("2 * 3 * 4 和 snake_case_name 不动")).toBe("2 * 3 * 4 和 snake_case_name 不动");
   });
 });
 

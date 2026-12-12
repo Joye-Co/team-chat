@@ -129,9 +129,25 @@ export function testsFromLog(events: unknown[]): TestCounts | null {
   return last;
 }
 
-/** A card title is plain text: inline code ticks of the first line go. */
-function plainTitle(line: string): string {
-  return line.replace(/`([^`\n]+)`/g, "$1");
+/**
+ * A card title is plain text (the app draws it as one line, no Markdown): the inline Markdown of
+ * the first line goes — code ticks, bold, italics, strikethrough, links, a heading's hashes, a
+ * quote's `>`. What sits inside code stays as written.
+ */
+export function plainTitle(line: string): string {
+  return line
+    .split(/(`[^`\n]+`)/)
+    .map((part, i) => (i % 2 === 1 ? part.slice(1, -1) : plainInline(part, i === 0)))
+    .join("");
+}
+
+function plainInline(s: string, atStart: boolean): string {
+  const t = atStart ? s.replace(/^\s{0,3}(?:#{1,6}\s+|>\s?)/, "") : s;
+  return t
+    .replace(/!?\[([^\]\n]*)\]\([^)\n]*\)/g, "$1")
+    .replace(/(\*\*|__)(?=\S)(.+?)(?<=\S)\1/g, "$2")
+    .replace(/~~(?=\S)(.+?)(?<=\S)~~/g, "$1")
+    .replace(/(?<![\w*])\*(?=[^\s*])([^*\n]+?)(?<=\S)\*(?![\w*])/g, "$1");
 }
 
 /** The done card of a run, or null when it would not be a valid Card v2. */
@@ -204,7 +220,7 @@ export function doneCard(opts: {
     v: 2 as const,
     rev: 1,
     intent: "done" as const,
-    title: cutUnits(plainTitle(firstLine(text, 200)), 200) || PROOF_TEXT.doneTitle,
+    title: cutUnits(plainTitle(firstLine(text, 1000)), 200) || PROOF_TEXT.doneTitle,
     fallback: cutUnits(text, 4000),
     blocks,
     data: { runId: opts.runId },
