@@ -91,6 +91,7 @@ jobs:
               - server/src/**
               - server/migrations/**
               - server/wrangler.jsonc
+              - server/cloudflare.config.ts
               - server/package.json
               - docs/bots.md
               - examples/**
@@ -106,6 +107,7 @@ jobs:
               - *js
               - ops/**
               - server/wrangler.jsonc
+              - server/cloudflare.config.ts
               - server/src/ops/index.ts
               - server/scripts/admin.ts
               - scripts/deploy-server.sh

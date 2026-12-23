@@ -3,15 +3,17 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev --env local --port 18798 --inspector-port 19798 --test-scheduled",
+    "dev": "cf dev --mode development -- --port 18798 --inspector-port 19798 --test-scheduled",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "types": "cf workers types"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.4.12",
     "@cloudflare/workers-types": "^5.20261102.1",
+    "cf": "^1.0.0",
     "typescript": "^7.0.2",
     "vitest": "~4.1.12",
-    "wrangler": "^4.156.1"
+    "wrangler": "^4.172.1"
   }
 }
